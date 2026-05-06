@@ -1,0 +1,119 @@
+# /var/snap/microk8s/current/args/kube-scheduler file to add a --write-config-to /var/tmp/scheduler.yaml
+
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: my-gpu-scheduler-sa
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: my-gpu-scheduler-role-binding
+subjects:
+- kind: ServiceAccount
+  name: my-gpu-scheduler-sa
+  namespace: kube-system
+roleRef:
+  kind: ClusterRole
+  name: system:kube-scheduler
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: my-gpu-scheduler-as-volume-scheduler
+subjects:
+- kind: ServiceAccount
+  name: my-gpu-scheduler-sa
+  namespace: kube-system
+roleRef:
+  kind: ClusterRole
+  name: system:volume-scheduler
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: my-gpu-scheduler-extension-apiserver-authentication-reader
+  namespace: kube-system
+roleRef:
+  kind: Role
+  name: extension-apiserver-authentication-reader
+  apiGroup: rbac.authorization.k8s.io
+subjects:
+- kind: ServiceAccount
+  name: my-gpu-scheduler-sa
+  namespace: kube-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: my-scheduler-config
+  namespace: kube-system
+data:
+  my-scheduler-config.yaml: |
+    apiVersion: kubescheduler.config.k8s.io/v1
+    kind: KubeSchedulerConfiguration
+    leaderElection:
+      leaderElect: false
+    profiles:
+    - schedulerName: my-gpu-scheduler
+    extenders:
+    - urlPrefix: "http://192.168.0.105:9999"
+      filterVerb: filter
+      prioritizeVerb: prioritize
+      bindVerb: bind
+      weight: 1
+      enableHTTPS: false
+      nodeCacheCapable: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: my-gpu-scheduler
+  namespace: kube-system
+  labels:
+    component: scheduler
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      component: scheduler
+      app: my-gpu-scheduler
+  template:
+    metadata:
+      labels:
+        component: scheduler
+        app: my-gpu-scheduler
+    spec:
+      serviceAccountName: my-gpu-scheduler-sa
+      containers:
+      - name: kube-scheduler
+        image: registry.k8s.io/kube-scheduler:v1.34.1
+        imagePullPolicy: IfNotPresent
+        command:
+        - /usr/local/bin/kube-scheduler
+        args:
+        - --config=/etc/kubernetes/scheduler/my-scheduler-config.yaml
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 10259
+            scheme: HTTPS
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 10259
+            scheme: HTTPS
+        resources:
+          requests:
+            cpu: "100m"
+        volumeMounts:
+        - name: scheduler-config-volume
+          mountPath: /etc/kubernetes/scheduler
+      hostNetwork: true
+      volumes:
+      - name: scheduler-config-volume
+        configMap:
+          name: my-scheduler-config
