@@ -22,43 +22,43 @@ class Detector(Server):
 
     @classmethod
     def load_model(cls):
-        # YOLOv8s weights are baked into the image at /root/.cache/torch/hub/checkpoints
-        model = YOLO("./yolov8s.pt")
-        # Some YOLO releases keep their state in `.model` while others expose nn.Module directly.
-        if hasattr(model, "model") and isinstance(model.model, torch.nn.Module):
-            model.model.eval()
-        cls.sample_image = cv2.imread("zidane.jpg")
-        cls.sample_image = cv2.resize(
-            cls.sample_image, dsize=(256, 256), interpolation=cv2.INTER_CUBIC
-        )
+        os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+        os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] = "1"
+        model = YOLO("./model_store/yolov8s.pt", task="detect")
+        model.eval()
+        cls.sample_image = Image.open("./zidane.jpg").resize((640, 640))
+        cls.sample_image = torch.from_numpy(np.array(cls.sample_image).transpose(2, 0, 1).astype(np.float32) / 255).unsqueeze(0)
         return model
+    
+    @classmethod
+    def after_gpu_active(cls):
+        os.environ.pop("PYTORCH_NVML_BASED_CUDA_CHECK", None)
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        return super().after_gpu_active()
 
     @classmethod
     def warmup(cls, model):
-        dev = "cuda:0" if next(model.model.parameters()).device.type != "cpu" else "cpu"
-        model.predict(cls.sample_image, device=torch.device(dev), verbose=False)
+        sample = cls.sample_image
+        dev = next(model.parameters()).device
+        if dev.type != DEVICE_CPU:
+            sample = sample.to(DEVICE_GPU)
+        return model.predict(sample, verbose=True, device=dev)
 
     @classmethod
     def preprocess(cls, data):
         decoded = base64.b64decode(data)
         image = Image.open(io.BytesIO(decoded))
+        image = image.resize((640, 640))
         return np.array(image)
 
     @classmethod
     def batch_preprocess(cls, batch: list):
-        return batch
+        return torch.from_numpy(np.array(batch).transpose((0, 3, 1, 2)).astype(np.float32) / 255)
 
     @classmethod
     def inference(cls, model, batch):
-        # Single-image-at-a-time inference (Ultralytics handles internal batching).
-        results = []
-        for img in batch:
-            results.append(model.predict(img, verbose=False)[0])
-        return results
-
-    @classmethod
-    def convert_batch_result(cls, preds):
-        return preds
+        dev = next(model.parameters()).device
+        return model.predict(batch, verbose=False, device=dev)
 
     @classmethod
     def get_next_target_data(cls, pred):

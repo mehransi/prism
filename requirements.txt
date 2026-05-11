@@ -1,0 +1,7 @@
+numpy==2.4.4
+opencv-python==4.13.0.92
+prometheus_client==0.25.0
+kubernetes-python-client @ git+https://github.com/reconfigurable-ml-pipeline/kubernetes-python-client.git
+barazmoon @ git+https://github.com/reconfigurable-ml-pipeline/load_tester
+scipy==1.17.1
+filelock==3.29.0

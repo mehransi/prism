@@ -54,7 +54,7 @@ async def receive(request):
 
 
 async def save(request):
-    with open(f"profiles-{model}.json", "a") as f:
+    with open(f"{os.path.dirname(__file__)}/profiles-{model}.json", "a") as f:
         json.dump(profiling, f, indent=2)
     return web.json_response({"success": True})
 

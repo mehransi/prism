@@ -25,10 +25,11 @@ EXPORTER_IP = os.environ["NODE_IP"]
 EXPORTER_PORT = 8008
 MODEL_PORT = 8000
 
-with open(f"{dirname}/../experiment_params/{model_name}.json") as f:
-    container_config = json.load(f)["container_config"]
+with open(f"{dirname}/{model_name}.json") as f:
+    container_config = json.load(f)
 
 gpu_mem_stats = {
+    "detector": dict(constant=311, per_batch=63),  # FIXME: Make sure consistent with the model params
     "classifier": dict(constant=353, per_batch=19.5),  # FIXME: Make sure consistent with the model params
 }
 
@@ -137,6 +138,16 @@ def promote(model_endpoint, mps, threading, batching):
     updating_configs.pop("env_vars")
     
     requests.post(f"http://192.168.0.105:9999/crupdate", json={"pod_name": model_name, "namespace": "mehran", "cpu": threading, "gpu": mps})
+    update_pod(
+        model_name,
+        containers=[
+            {
+                "name": container_config["name"], "image": container_config["image"],
+                "request_cpu": threading, "limit_cpu": threading
+            }
+        ],
+        namespace=namespace
+    )
     return requests.post(f"http://{model_endpoint}/reconfig", data=json.dumps({"mps_percent": mps, "threading": threading, "batch_size": batching, **additional_kwargs}))
 
 
