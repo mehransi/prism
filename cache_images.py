@@ -6,6 +6,8 @@ project_name = "adaip"
 namespace = "mehran"
 images = [
     f"mehransi/main:{project_name}-video-classifier",
+    f"mehransi/main:{project_name}-video-detector",
+    f"mehransi/main:{project_name}-adapter",
 ]
 
 if __name__ == "__main__":
@@ -28,6 +30,7 @@ if __name__ == "__main__":
                     "env_vars": {
                         "NEXT_TARGET_ENDPOINT": "localhost:8000",
                         "QUEUE_ENDPOINT": "localhost:8000",
+                        "ADAPTER_TYPE": "adaip",
                         "PORT": "8000",
                         "URL_PATH": "/predict",
                         "YOLO_OFFLINE": "true",

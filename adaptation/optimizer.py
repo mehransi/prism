@@ -101,7 +101,8 @@ def upscaler(rates: List[int], instances_by_stage: Dict[int, List[dict]], model_
         if dp[current_stage][j][0] < dp[current_stage][best_latency_budget][0]:
             best_latency_budget = j
     for s in range(len(instances_by_stage) - 1, -1, -1):
-        print("here", s, best_latency_budget)
+        if dp[s][best_latency_budget][1] is None:
+            return None
         new_instances_by_stage[s] = [x[2] for x in dp[s][best_latency_budget][1]]
         best_latency_budget = dp[s][best_latency_budget][2]
         
@@ -198,7 +199,8 @@ def downscaler(rates: List[int], instances_by_stage: Dict[int, List[dict]], mode
             best_latency_budget = j
             break
     for s in range(len(instances_by_stage) - 1, -1, -1):
-        print("here", s, best_latency_budget)
+        if dp[s][best_latency_budget][0] is None:
+            return None
         new_instances_by_stage[s] = [x[2] for x in dp[s][best_latency_budget][0]]
         best_latency_budget = dp[s][best_latency_budget][1]
         
@@ -407,7 +409,7 @@ def check_feasible(rate, instance, model_params, latency_budget):
 
     if instance["batch"] > model_params[f"max_{hw}pu_batch"]:
         return False
-    if instance["gpu"] > 100:
+    if instance["gpu"] > model_params["max_gpu"]:
         return False
     if instance["cpu"] > model_params["max_cpu"]:
         return False

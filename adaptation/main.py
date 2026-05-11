@@ -228,7 +228,7 @@ class PipelineAdapter:
             avg_cpu = sum(
                 mp["max_cpu"] if x["gpu"] > 0 else x["cpu"] for x in instances
             ) / len(instances)
-            if avg_cpu > mp["min_cpu"]:
+            if avg_cpu > mp["base_cpu"]:
                 continue
             tp_after = sum(get_throughput(x, mp) for x in instances[:-1])
             if tp_after >= rate + 2 * (rate ** 0.5):
@@ -260,7 +260,7 @@ class PipelineAdapter:
             cpus = [1] * self.num_stages
         else:
             gpus = [0] * self.num_stages
-            cpus = [self.model_params_by_stage[i]["min_cpu"] for i in range(self.num_stages)]
+            cpus = [self.model_params_by_stage[i]["base_cpu"] for i in range(self.num_stages)]
             for i in range(self.num_stages):
                 if self.current_state.get(i):
                     cur = max(x["cpu"] for x in self.current_state[i])
@@ -462,7 +462,7 @@ class PipelineAdapter:
         mp = self.model_params_by_stage[stage_idx]
         config = {
             "gpu": 0,
-            "cpu": mp["min_cpu"],
+            "cpu": mp["base_cpu"],
             "batch": 1,
             "batch_timeout": 0,
         }

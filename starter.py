@@ -32,8 +32,8 @@ project_name = "adaip"
 
 pipeline_name = sys.argv[1]
 adapter_type = sys.argv[2]
-assert adapter_type in ["vcg", "fa2-cpu", "fa2-gpu", "rs"], (
-    "Adapter type must be one of {vcg, fa2-cpu, fa2-gpu, rs}"
+assert adapter_type in [project_name, "fa2-cpu", "fa2-gpu", "rs"], (
+    f"Adapter type must be one of {{{project_name}, fa2-cpu, fa2-gpu, rs}}"
 )
 workload_type = sys.argv[3]
 assert workload_type in ["azure", "twitter", "manual"]
@@ -41,7 +41,7 @@ assert workload_type in ["azure", "twitter", "manual"]
 repetition = sys.argv[4]
 
 POD_SCHEDULER_NAME = "default-scheduler"
-if adapter_type in ["fa2-gpu", "vcg", "rs"]:
+if adapter_type in ["fa2-gpu", project_name, "rs"]:
     POD_SCHEDULER_NAME = "my-gpu-scheduler"
 
 with open(f"experiment_params/{pipeline_name}.json") as f:
@@ -115,13 +115,13 @@ def stage_throughput(instance, mp):
 
 initial_replicas = [1] * num_stages
 initial_batches = [1] * num_stages
-initial_cpus = [pipeline_config["stages"][i]["model_params"]["min_cpu"] for i in range(num_stages)]
+initial_cpus = [pipeline_config["stages"][i]["model_params"]["base_cpu"] for i in range(num_stages)]
 initial_gpus = [0] * num_stages
 
 if adapter_type == "fa2-cpu":
     for i in range(num_stages):
         mp = pipeline_config["stages"][i]["model_params"]
-        ins = {"cpu": mp["min_cpu"], "gpu": 0, "batch": 1}
+        ins = {"cpu": mp["base_cpu"], "gpu": 0, "batch": 1}
         tp = stage_throughput(ins, mp)
         initial_replicas[i] = max(1, math.ceil(max(workload[:30]) / max(1, tp)))
 elif adapter_type == "fa2-gpu":
@@ -140,7 +140,7 @@ elif adapter_type == "rs":
         tp = stage_throughput(ins, mp)
         initial_cpus[i] = mp["max_cpu"]
         initial_replicas[i] = max(1, math.ceil(max(workload) / max(1, tp)))
-elif adapter_type == "vcg":
+elif adapter_type == project_name:
     if workload_type == "twitter":
         for i in range(num_stages):
             mp = pipeline_config["stages"][i]["model_params"]
@@ -539,7 +539,7 @@ if __name__ == "__main__":
             pass
 
     exporter = subprocess.Popen(
-        ["python", f"models/exporter_pipeline_{pipeline_name}.py", str(SLO / 1000)]
+        ["python", f"pipelines/exporter_pipeline_{pipeline_name}.py", str(SLO / 1000)]
     )
     time.sleep(FIRST_DECIDE_DELAY_MINUTES * 10)
     event = Event()
