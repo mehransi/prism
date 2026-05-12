@@ -14,7 +14,7 @@ counter = count()
 # https://salad.com/pricing
 DEVICE_MEMORY = int(os.getenv("DEVICE_MEMORY", 20000))  # 0.001$/h per 1GB - Assumption: One specific GPU device type requested by developer
 COST_C = float(os.getenv("COST_C", 8))  # 0.008$/h per physical
-COST_G = float(os.getenv("COST_G", 280))  # Approx 0.28$/h per device (close to RTX 4080)
+COST_G = float(os.getenv("COST_G", 260))  # 0.26$/h per device (RTX 4070 Ti Super)
 
 
 _GAMMA_CACHE = {}
@@ -27,10 +27,13 @@ def _get_cached_gamma(b: int, rate: int) -> int:
     return _GAMMA_CACHE[key]
 
 
-def latency_cpu(c: int, b: int, base_cpu: int, alpha: float, beta: float, ppc: float) -> float:
-    l1b = alpha * b + beta
-    suc = 1 / (1 - ppc + ppc / (c / base_cpu))
-    return l1b / suc
+def latency_cpu(c: int, b: int, model_params: dict) -> float:
+    cpu_latency_map = model_params["cpu_latency_map"]
+    key = str((c, b))
+    if key in cpu_latency_map:
+        return float(cpu_latency_map[key])
+    raise KeyError(f"Missing cpu latency profile for cpu={c}, batch={b}")
+
 
 
 def latency_gpu(g: int, b: int, gpu_base_percent: int, alpha: float, beta: float, ppg: float) -> float:
@@ -45,10 +48,7 @@ def get_latency(instance: dict, model_params: dict) -> float:
             instance["gpu"], instance["batch"], model_params["base_gpu"],
             model_params["alpha_gpu"], model_params["beta_gpu"], model_params["ppg"]
         )
-    return latency_cpu(
-        instance["cpu"], instance["batch"], model_params["base_cpu"],
-        model_params["alpha_cpu"], model_params["beta_cpu"], model_params["ppc"]
-    )
+    return latency_cpu(instance["cpu"], instance["batch"], model_params)
 
 
 def get_cost(instance_list: list, model_params: dict) -> float:
@@ -64,11 +64,9 @@ def get_throughput(instance: dict, model_params: dict) -> int:
     return int(1000 * instance["batch"] / get_latency(instance, model_params))
 
 
-
 def upscaler(rates: List[int], queue_sizes: List[int], instances_by_stage: Dict[int, List[dict]], model_params_by_stage: Dict[int, dict], pipeline_params: dict):
     slo_end = pipeline_params["SLO"] + 1
     cache_map = {}
-    # dp[s][j] optimal cost of stage i with latency budget j: dp[i][j] = min(cost[s][j - k] + dp[s - 1][k]) for k in range(1, j)
     dp = [[(math.inf, None, 0) for _ in range(slo_end)] for _ in range(len(instances_by_stage))]
     for s in instances_by_stage:
         instances = [
@@ -438,7 +436,6 @@ def calculate_gpu_memory(batch, model_params):
     return math.ceil(1.1 * requested_gpu_mem / 1000) * 1000
 
 def check_feasible(rate, instance, model_params, latency_budget):
-    lat = get_latency(instance, model_params)
     if instance["gpu"] > 0:
         hw = "g"
     else:
@@ -450,7 +447,10 @@ def check_feasible(rate, instance, model_params, latency_budget):
         return False
     if instance["cpu"] > model_params["max_cpu"]:
         return False
+    if instance["gpu"] == 0 and (instance["batch"] > instance["cpu"] or instance["cpu"] < model_params["base_cpu"]):
+        return False
     
+    lat = get_latency(instance, model_params)
     q_delay = get_queuing(rate, instance["batch"])
     if lat + q_delay > latency_budget:
         return False
@@ -465,57 +465,74 @@ if __name__ == "__main__":
     # Detector - Classifier
     model_params_by_s = {
         0: {
-            "gpu_mem_constant": 387,
-            "gpu_mem_per_batch": 152,
+            "gpu_mem_constant": 311,
+            "gpu_mem_per_batch": 63,
             "base_gpu": 10,
-            "alpha_gpu": 40, 
-            "beta_gpu": 5, 
-            "ppg": 0.8192307692307693,
+            "max_gpu": 40,
+            "alpha_gpu": 18.666666666666668, 
+            "beta_gpu": 4.666666666666667, 
+            "ppg": 0.633116883116883,
             "max_gpu_batch": 16,
             "base_cpu": 1,
-            "alpha_cpu": 580.3333333333334,
-            "beta_cpu": -84.66666666666667,
-            "ppc": 0.962995465847594,
-            "max_cpu": 7,
-            "max_cpu_batch": 8,
+            "max_cpu": 4,
+            "max_cpu_batch": 4,
+            "cpu_latency_map": {
+                "(1, 1)": 219,
+                "(2, 1)": 114,
+                "(2, 2)": 224,
+                "(3, 1)": 87,
+                "(3, 2)": 167,
+                "(3, 3)": 257,
+                "(4, 1)": 68,
+                "(4, 2)": 132,
+                "(4, 3)": 199,
+                "(4, 4)": 266
+            },
             "RAM": 4,  # GB
             
         },
         1: {
-            "gpu_mem_constant": 297,
-            "gpu_mem_per_batch": 20,
+            "gpu_mem_constant": 353,
+            "gpu_mem_per_batch": 19.5,
             "base_gpu": 10,
-            "alpha_gpu": 5.833333333333333, 
-            "beta_gpu": 6.333333333333333, 
-            "ppg": 0.8018867924528301,
+            "max_gpu": 40,
+            "alpha_gpu": 4.833333333333333, 
+            "beta_gpu": 2.3333333333333335, 
+            "ppg": 0.7621951219512194,
             "max_gpu_batch": 16,
             "base_cpu": 1,
-            "alpha_cpu": 68.5,
-            "beta_cpu": 3.0,
-            "ppc": 0.8856624319419238,
-            "max_cpu": 7,
-            "max_cpu_batch": 8,
+            "max_cpu": 4,
+            "max_cpu_batch": 4,
+            "cpu_latency_map": {
+                "(1, 1)": 68,
+                "(2, 1)": 39,
+                "(2, 2)": 79,
+                "(3, 1)": 30,
+                "(3, 2)": 54,
+                "(3, 3)": 85,
+                "(4, 1)": 24,
+                "(4, 2)": 46,
+                "(4, 3)": 70,
+                "(4, 4)": 94
+            },
             "RAM": 3,  # GB
             
         }
     }
     instances_by_s = {
         0: [
-            {"name": "somename01", "gpu": 0, "cpu": 3, "batch": 1, "timeout": 1000},
-            {"name": "somename02", "gpu": 0, "cpu": 4, "batch": 1, "timeout": 1000},
-            {"name": "somename03", "gpu": 0, "cpu": 5, "batch": 1, "timeout": 1000},
-            {"name": "somename04", "gpu": 0, "cpu": 3, "batch": 1, "timeout": 1000},
+            {"name": "somename01", "gpu": 10, "cpu": 1, "batch": 4, "timeout": 0},
+            {"name": "somename02", "gpu": 20, "cpu": 1, "batch": 4, "timeout": 0},
         ],
         1: [
-            {"name": "somename11", "gpu": 0, "cpu": 2, "batch": 1, "timeout": 1000},
-            {"name": "somename12", "gpu": 0, "cpu": 1, "batch": 1, "timeout": 1000},
-            {"name": "somename13", "gpu": 0, "cpu": 1, "batch": 1, "timeout": 1000}
+            {"name": "somename11", "gpu": 10, "cpu": 1, "batch": 4, "timeout": 0},
+            {"name": "somename12", "gpu": 10, "cpu": 1, "batch": 4, "timeout": 0},
         ]
     }
     
     print("hhhhhhhhhhhhhhhhh")
-    sample_ins = {"gpu": 10, "cpu": 1, "batch": 1}
-    sample_ins2 = {"gpu": 10, "cpu": 1, "batch": 1}
+    sample_ins = {"gpu": 40, "cpu": 1, "batch": 16}
+    sample_ins2 = {"gpu": 40, "cpu": 1, "batch": 16}
     print(get_latency(sample_ins, model_params_by_s[0]))
     print(get_queuing(100, sample_ins["batch"]))
     print(get_throughput(sample_ins, model_params_by_s[0]))
@@ -531,7 +548,7 @@ if __name__ == "__main__":
     print("-" * 50)
     
     t = time.perf_counter()
-    new_instances = upscaler([100, 100], instances_by_s, model_params_by_s, {"SLO": 1000})
+    new_instances = upscaler([197, 104], [109, 0], instances_by_s, model_params_by_s, {"SLO": 500})
     print(new_instances, "upscaler took", time.perf_counter() - t)
     for s in new_instances:
         print("cost", s,get_cost(new_instances[s], model_params_by_s[s]))
@@ -546,7 +563,7 @@ if __name__ == "__main__":
     print()
     
     t = time.perf_counter()
-    new_instances = downscaler([10, 10], new_instances, model_params_by_s, {"SLO": 1000})
+    new_instances = downscaler([10, 10], [0, 0], new_instances, model_params_by_s, {"SLO": 500})
     print(new_instances, "downscaler took", time.perf_counter() - t)
     for s in new_instances:
         print("cost", s,get_cost(new_instances[s], model_params_by_s[s]))
@@ -566,7 +583,7 @@ if __name__ == "__main__":
     
     print("RightSizing")
     t = time.perf_counter()
-    new_instances = rightsizing([100, 100], model_params_by_s, {"SLO": 1000})
+    new_instances = rightsizing([100, 100], model_params_by_s, {"SLO": 500})
     print(new_instances, "rightsizing took", time.perf_counter() - t)
     for s in new_instances:
         print("cost", s,get_cost(new_instances[s], model_params_by_s[s]))
@@ -580,7 +597,7 @@ if __name__ == "__main__":
     print()
     print("fa2")
     t = time.perf_counter()
-    new_instances = fa2([100, 100], model_params_by_s, {"SLO": 1000}, [20, 10], [1, 1])
+    new_instances = fa2([100, 100], model_params_by_s, {"SLO": 500}, [20, 10], [1, 1])
     print(new_instances, "fa2 took", time.perf_counter() - t)
     for s in new_instances:
         print("cost", s,get_cost(new_instances[s], model_params_by_s[s]))

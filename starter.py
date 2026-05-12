@@ -68,9 +68,9 @@ with open(workload_file) as f:
 
 wl_divider = 1
 if workload_type == "twitter":
-    wl_divider = 1 / 3
+    wl_divider = 2 / 3
 elif workload_type == "azure":
-    wl_divider = 4
+    wl_divider = 8
 
 wl = list(map(lambda x: round(max(1, int(x) / wl_divider)), wl.split()))
 
@@ -92,9 +92,11 @@ num_stages = len(pipeline_config["stages"])
 
 
 def latency_cpu(c, b, mp):
-    suc = 1 / (1 - mp["ppc"] + mp["ppc"] / (c / mp["base_cpu"]))
-    l1b = mp["alpha_cpu"] * b + mp["beta_cpu"]
-    return l1b / suc
+    cpu_latency_map = mp["cpu_latency_map"]
+    key = str((c, b))
+    if key in cpu_latency_map:
+        return float(cpu_latency_map[key])
+    raise KeyError(f"Missing cpu latency profile for cpu={c}, batch={b}")
 
 
 def latency_gpu(g, b, mp):
@@ -269,7 +271,7 @@ def deploy_adapter(next_target_endpoints, prometheus_endpoint, queue_endpoints, 
         "component": "adapter",
     }
     for i in range(num_stages):
-        env_vars = pipeline_config["stages"][i]["model_params"]["container_config"]["env_vars"]
+        env_vars = pipeline_config["stages"][i]["container_config"]["env_vars"]
         env_vars["NEXT_TARGET_ENDPOINT"] = f"http://{next_target_endpoints[i]}"
         env_vars["QUEUE_ENDPOINT"] = f"http://{queue_endpoints[i]}"
 
@@ -307,6 +309,15 @@ def deploy_adapter(next_target_endpoints, prometheus_endpoint, queue_endpoints, 
                     "LATENCY_SLO": SLO,
                     "MODEL_PARAMS_BY_STAGE": json.dumps(
                         {i: pipeline_config["stages"][i]["model_params"] for i in range(num_stages)}
+                    ),
+                    "CONTAINER_CONFIG_BY_STAGE": json.dumps(
+                        {i: pipeline_config["stages"][i]["container_config"] for i in range(num_stages)}
+                    ),
+                    "POD_VOLUMES_BY_STAGE": json.dumps(
+                        {i: pipeline_config["stages"][i]["pod_volumes"] for i in range(num_stages)}
+                    ),
+                    "POD_LABELS_BY_STAGE": json.dumps(
+                        {i: pipeline_config["stages"][i]["pod_labels"] for i in range(num_stages)}
                     ),
                     "STAGE_NAMES": json.dumps(
                         {i: pipeline_config["stages"][i]["stage_name"] for i in range(num_stages)}

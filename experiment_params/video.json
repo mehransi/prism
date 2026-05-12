@@ -1,5 +1,5 @@
 {
-    "SLO": 750,
+    "SLO": 500,
     "vertical_stabilization": 5,
     "stages": [
         {
@@ -15,41 +15,50 @@
                 "max_cpu_batch": 8,
                 "gpu_mem_constant": 311,
                 "gpu_mem_per_batch": 63,
-                "alpha_cpu": 230.5,
-                "beta_cpu": -22.0,
-                "ppc": 0.9392592592592592,
+                "cpu_latency_map": {
+                    "(1, 1)": 219,
+                    "(2, 1)": 114,
+                    "(2, 2)": 224,
+                    "(3, 1)": 87,
+                    "(3, 2)": 167,
+                    "(3, 3)": 257,
+                    "(4, 1)": 68,
+                    "(4, 2)": 132,
+                    "(4, 3)": 199,
+                    "(4, 4)": 266
+                },
                 "alpha_gpu": 18.666666666666668,
                 "beta_gpu": 4.666666666666667,
-                "ppg": 0.633116883116883,
-                "container_config": {
-                    "name": "video-detector-container",
-                    "image": "mehransi/main:adaip-video-detector",
-                    "request_mem": "4Gi",
-                    "limit_mem": "4Gi",
-                    "image_pull_policy": "Always",
-                    "volume_mounts": [
-                        {"mount_path": "/tmp/nvidia-mps", "name": "mps-pipe"}
-                    ],
-                    "env_vars": {
-                        "NEXT_TARGET_ENDPOINT": "",
-                        "QUEUE_ENDPOINT": "",
-                        "PORT": "8000",
-                        "YOLO_OFFLINE": "true",
-                        "PYTHONUNBUFFERED": "1",
-                        "NVIDIA_VISIBLE_DEVICES": "all"
-                    },
-                    "container_ports": [8000]
+                "ppg": 0.633116883116883
+            },
+            "container_config": {
+                "name": "video-detector-container",
+                "image": "mehransi/main:adaip-video-detector",
+                "request_mem": "4Gi",
+                "limit_mem": "4Gi",
+                "image_pull_policy": "Always",
+                "volume_mounts": [
+                    {"mount_path": "/tmp/nvidia-mps", "name": "mps-pipe"}
+                ],
+                "env_vars": {
+                    "NEXT_TARGET_ENDPOINT": "",
+                    "QUEUE_ENDPOINT": "",
+                    "PORT": "8000",
+                    "YOLO_OFFLINE": "true",
+                    "PYTHONUNBUFFERED": "1",
+                    "NVIDIA_VISIBLE_DEVICES": "all"
                 },
-                "pod_labels": {
-                    "pipeline": "video",
-                    "component": "model-server",
-                    "stage": "video-detector",
-                    "project": "adaip"
-                },
-                "pod_volumes": [
-                    {"name": "mps-pipe", "host_path": {"path": "/tmp/nvidia-mps"}}
-                ]
-            }
+                "container_ports": [8000]
+            },
+            "pod_labels": {
+                "pipeline": "video",
+                "component": "model-server",
+                "stage": "video-detector",
+                "project": "adaip"
+            },
+            "pod_volumes": [
+                {"name": "mps-pipe", "host_path": {"path": "/tmp/nvidia-mps"}}
+            ]
         },
         {
             "stage_name": "video-classifier",
@@ -64,40 +73,49 @@
                 "max_cpu_batch": 8,
                 "gpu_mem_constant": 353,
                 "gpu_mem_per_batch": 19.5,
-                "alpha_cpu": 72.0,
-                "beta_cpu": -8.0,
-                "ppc": 0.8857142857142857,
+                "cpu_latency_map": {
+                    "(1, 1)": 68,
+                    "(2, 1)": 39,
+                    "(2, 2)": 79,
+                    "(3, 1)": 30,
+                    "(3, 2)": 54,
+                    "(3, 3)": 85,
+                    "(4, 1)": 24,
+                    "(4, 2)": 46,
+                    "(4, 3)": 70,
+                    "(4, 4)": 94
+                },
                 "alpha_gpu": 4.833333333333333,
                 "beta_gpu": 2.3333333333333335,
-                "ppg": 0.7621951219512194,
-                "container_config": {
-                    "name": "video-classifier-container",
-                    "image": "mehransi/main:adaip-video-classifier",
-                    "request_mem": "3Gi",
-                    "limit_mem": "3Gi",
-                    "image_pull_policy": "Always",
-                    "volume_mounts": [
-                        {"mount_path": "/tmp/nvidia-mps", "name": "mps-pipe"}
-                    ],
-                    "env_vars": {
-                        "NEXT_TARGET_ENDPOINT": "",
-                        "QUEUE_ENDPOINT": "",
-                        "PORT": "8000",
-                        "PYTHONUNBUFFERED": "1",
-                        "NVIDIA_VISIBLE_DEVICES": "all"
-                    },
-                    "container_ports": [8000]
+                "ppg": 0.7621951219512194
+            },
+            "container_config": {
+                "name": "video-classifier-container",
+                "image": "mehransi/main:adaip-video-classifier",
+                "request_mem": "3Gi",
+                "limit_mem": "3Gi",
+                "image_pull_policy": "Always",
+                "volume_mounts": [
+                    {"mount_path": "/tmp/nvidia-mps", "name": "mps-pipe"}
+                ],
+                "env_vars": {
+                    "NEXT_TARGET_ENDPOINT": "",
+                    "QUEUE_ENDPOINT": "",
+                    "PORT": "8000",
+                    "PYTHONUNBUFFERED": "1",
+                    "NVIDIA_VISIBLE_DEVICES": "all"
                 },
-                "pod_labels": {
-                    "pipeline": "video",
-                    "component": "model-server",
-                    "stage": "video-classifier",
-                    "project": "adaip"
-                },
-                "pod_volumes": [
-                    {"name": "mps-pipe", "host_path": {"path": "/tmp/nvidia-mps"}}
-                ]
-            }
+                "container_ports": [8000]
+            },
+            "pod_labels": {
+                "pipeline": "video",
+                "component": "model-server",
+                "stage": "video-classifier",
+                "project": "adaip"
+            },
+            "pod_volumes": [
+                {"name": "mps-pipe", "host_path": {"path": "/tmp/nvidia-mps"}}
+            ]
         }
     ]
 }

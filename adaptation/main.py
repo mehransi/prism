@@ -40,6 +40,9 @@ class PipelineAdapter:
         self.pipeline_slo = int(os.environ["LATENCY_SLO"])
         self.scale_out_threshold = float(os.getenv("SCALE_OUT_THRESHOLD", 0.7))
         self.model_params_by_stage = _load_indexed_dict("MODEL_PARAMS_BY_STAGE")
+        self.container_config_by_stage = _load_indexed_dict("CONTAINER_CONFIG_BY_STAGE")
+        self.pod_volumes_by_stage = _load_indexed_dict("POD_VOLUMES_BY_STAGE")
+        self.pod_labels_by_stage = _load_indexed_dict("POD_LABELS_BY_STAGE")
         self.stage_names = _load_indexed_dict("STAGE_NAMES")
         self.pod_ports = _load_indexed_dict("POD_PORTS")
 
@@ -51,7 +54,7 @@ class PipelineAdapter:
 
         self.memory_per_replica = {}
         for i in range(self.num_stages):
-            mem = self.model_params_by_stage[i]["container_config"]["request_mem"]
+            mem = self.container_config_by_stage[i]["request_mem"]
             self.memory_per_replica[i] = int(mem[: mem.index("G")])
 
         self.prometheus_session = None
@@ -102,8 +105,15 @@ class PipelineAdapter:
     async def adapt(self):
         start_time = time.perf_counter()
 
-        # TODO: Rates and queue sizes for each stage separately
         rates = await asyncio.gather(*(self.get_current_rps(i) for i in range(self.num_stages)))
+        for i in range(1, self.num_stages):
+            rates[i] = max(rates[i], rates[i - 1])
+        current_tp = [
+            sum(
+                get_throughput(x, self.model_params_by_stage[s])
+                for x in self.current_state[s]
+            ) for s in range(self.num_stages)
+        ]
         queue_sizes = await asyncio.gather(*(self.get_stage_queue_size(i) for i in range(self.num_stages)))
 
         pods = get_pods(self.k8s_namespace)["pods"]
@@ -113,7 +123,7 @@ class PipelineAdapter:
             if p["phase"] == "Running" and p["terminating"] is False
             and any(p["name"].startswith(self.stage_names[i]) for i in range(self.num_stages))
         ]
-        current_tp = self._bottleneck_throughput()
+        
         self.logger.info(
             f"datetime={str(datetime.now())}, starting adapt. "
             f"current_state: {json.dumps(self.current_state)}"
@@ -161,7 +171,7 @@ class PipelineAdapter:
                 return
         else:
             new_state = upscaler(
-                rates, self.current_state, self.model_params_by_stage,
+                rates, queue_sizes, self.current_state, self.model_params_by_stage,
                 {"SLO": self.pipeline_slo},
             )
             self.logger.info(
@@ -171,7 +181,9 @@ class PipelineAdapter:
                 # Saturate every stage at its max gpu as last resort.
                 new_state = {
                     i: [
-                        {**ins, "gpu": self.model_params_by_stage[i]["max_gpu"]}
+                        {**ins, "cpu": 1, "gpu": self.model_params_by_stage[i]["max_gpu"], "batch": self.model_params_by_stage[i]["max_gpu_batch"]}
+                         if current_tp[i] < rates[i] 
+                         else {**ins}
                         for ins in self.current_state[i]
                     ]
                     for i in range(self.num_stages)
@@ -462,9 +474,9 @@ class PipelineAdapter:
             instance_config["name"] = self.generate_pod_name(stage_idx)
         instance_config.setdefault("batch_timeout", 0)
         mp = self.model_params_by_stage[stage_idx]
-        container_config = mp["container_config"]
-        pod_volumes = mp.get("pod_volumes", [])
-        pod_labels = mp["pod_labels"]
+        container_config = self.container_config_by_stage[stage_idx]   
+        pod_volumes = self.pod_volumes_by_stage[stage_idx]
+        pod_labels = self.pod_labels_by_stage[stage_idx]
 
         loop = asyncio.get_event_loop()
         t = time.perf_counter()
@@ -564,7 +576,7 @@ class PipelineAdapter:
                 response = await response.json()
                 if response["success"] is False:
                     self.logger.info(
-                        f"datetime={str(datetime.now())}, crupdate failed stage {stage_idx}. "
+                        f"datetime={str(datetime.now())}, crupdate failed stage {stage_idx}. {response}"
                         f"Creating new pod. name: {new_config['name']}"
                     )
                     name = new_config.pop("name")
