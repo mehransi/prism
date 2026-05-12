@@ -99,27 +99,12 @@ class PipelineAdapter:
         async with self.state_lock:
             self.redis.set(self.redis_key, json.dumps(self.current_state))
 
-    def _bottleneck_throughput(self) -> int:
-        """
-        Returns the min over all stages of the sum of per-replica throughputs at that stage.
-        """
-        if not self.current_state:
-            return 0
-        tp = math.inf
-        for s in range(self.num_stages):
-            stage_tp = sum(
-                get_throughput(x, self.model_params_by_stage[s])
-                for x in self.current_state[s]
-            )
-            if stage_tp < tp:
-                tp = stage_tp
-        return int(tp) if tp != math.inf else 0
-
     async def adapt(self):
         start_time = time.perf_counter()
-        rate = await self.get_current_rps()
-        queue_size_total = await self.get_total_queue_size()
-        rates = [rate] * self.num_stages
+
+        # TODO: Rates and queue sizes for each stage separately
+        rates = await asyncio.gather(*(self.get_current_rps(i) for i in range(self.num_stages)))
+        queue_sizes = await asyncio.gather(*(self.get_stage_queue_size(i) for i in range(self.num_stages)))
 
         pods = get_pods(self.k8s_namespace)["pods"]
         pods = [
@@ -134,12 +119,12 @@ class PipelineAdapter:
             f"current_state: {json.dumps(self.current_state)}"
         )
         self.logger.info(
-            f"datetime={str(datetime.now())}, {rate=}, q_total={queue_size_total}, "
+            f"datetime={str(datetime.now())}, {rates=}, q_by_stage={queue_sizes}, "
             f"{current_tp=}, stabilization_counter: {self.vertical_stabilization_counter}"
         )
 
         # Stabilization: only scale down after N consecutive low-load decisions.
-        if rate + 2 * (rate ** 0.5) < current_tp:
+        if self._is_over_provisioned(rates):
             if self.vertical_stabilization_counter < self.vertical_stabilization:
                 self.vertical_stabilization_counter += 1
                 return
@@ -148,10 +133,10 @@ class PipelineAdapter:
         new_state = None
         scaled_in_stage = None
 
-        if rate + 2 * (rate ** 0.5) < current_tp:
+        if self._is_over_provisioned(rates):
             # Try a per-stage scale-in: if any stage has avg-cpu near min_cpu and
             # removing one replica still meets the rate, drop one pod from that stage.
-            scaled_in_stage = self._try_pick_scale_in_stage(rate)
+            scaled_in_stage = self._try_pick_scale_in_stage(rates)
             if scaled_in_stage is not None:
                 pod_to_delete = self.current_state[scaled_in_stage][-1]
                 async with self.state_lock:
@@ -166,7 +151,7 @@ class PipelineAdapter:
 
             # Otherwise call downscaler to lower per-replica resources.
             new_state = downscaler(
-                rates, self.current_state, self.model_params_by_stage,
+                rates, queue_sizes, self.current_state, self.model_params_by_stage,
                 {"SLO": self.pipeline_slo},
             )
             self.logger.info(
@@ -212,13 +197,23 @@ class PipelineAdapter:
         self.logger.info(
             f"datetime={str(datetime.now())}, adaptation took: {time.perf_counter() - start_time:.3f}"
         )
+    
 
-    def _try_pick_scale_in_stage(self, rate: int):
-        """Pick a stage that can lose a replica without breaking the rate.
+    def _is_over_provisioned(self, rates: list[int]) -> bool:
+        res = True
+        for s in range(self.num_stages):
+            stage_tp = sum(
+                get_throughput(x, self.model_params_by_stage[s])
+                for x in self.current_state[s]
+            )
+            if stage_tp <= rates[s] + 2 * (rates[s] ** 0.5):
+                res = False
+                break
+        return res
 
-        Mirrors the single-model scale-in heuristic but applied per stage:
-        a stage is eligible if its replicas are at min CPU on average and
-        N-1 replicas can still serve `rate + 2*sqrt(rate)`.
+    def _try_pick_scale_in_stage(self, rates: list[int]) -> int | None:
+        """
+        Pick a stage that can lose a replica without breaking the rate.
         """
         for s in range(self.num_stages):
             instances = self.current_state[s]
@@ -231,7 +226,7 @@ class PipelineAdapter:
             if avg_cpu > mp["base_cpu"]:
                 continue
             tp_after = sum(get_throughput(x, mp) for x in instances[:-1])
-            if tp_after >= rate + 2 * (rate ** 0.5):
+            if tp_after >= rates[s] + 2 * (rates[s] ** 0.5):
                 return s
         return None
 
@@ -353,25 +348,14 @@ class PipelineAdapter:
                     ]
                     self.redis.set(self.redis_key, json.dumps(self.current_state))
 
-    async def get_current_rps(self) -> int:
+    async def get_current_rps(self, stage_idx: int) -> int:
         t = time.perf_counter()
-        history = await self.get_rps_history(10)
+        history = await self.get_rps_history(stage_idx, 10)
         rps = max(history) if history else 0
         self.logger.info(
             f"datetime={str(datetime.now())}, get_current_rps_took: {time.perf_counter() - t:.3f}"
         )
         return max(1, math.ceil(rps))
-
-    async def get_total_queue_size(self) -> int:
-        """Sum of queue sizes across all stage queues."""
-        total = 0
-        for s in range(self.num_stages):
-            try:
-                q = await self.get_stage_queue_size(s)
-                total += q
-            except Exception:
-                pass
-        return total
 
     async def get_stage_queue_size(self, stage_idx: int) -> int:
         async with self.prometheus_session.post(
@@ -387,14 +371,14 @@ class PipelineAdapter:
             except Exception:
                 return 0
 
-    async def get_rps_history(self, seconds: int):
+    async def get_rps_history(self, stage_idx: int, seconds: int):
         now = datetime.now().timestamp()
         if self.prometheus_session is None:
             self.prometheus_session = ClientSession(base_url=os.environ["PROMETHEUS_ENDPOINT"])
         async with self.prometheus_session.post(
             "/api/v1/query_range",
             params={
-                "query": 'queue_requests_total{stage="stage-0"}',
+                "query": f'queue_requests_total{{stage="stage-{stage_idx}"}}',
                 "start": now - seconds,
                 "end": now,
                 "step": 1,

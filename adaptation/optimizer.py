@@ -65,7 +65,7 @@ def get_throughput(instance: dict, model_params: dict) -> int:
 
 
 
-def upscaler(rates: List[int], instances_by_stage: Dict[int, List[dict]], model_params_by_stage: Dict[int, dict], pipeline_params: dict):
+def upscaler(rates: List[int], queue_sizes: List[int], instances_by_stage: Dict[int, List[dict]], model_params_by_stage: Dict[int, dict], pipeline_params: dict):
     slo_end = pipeline_params["SLO"] + 1
     cache_map = {}
     # dp[s][j] optimal cost of stage i with latency budget j: dp[i][j] = min(cost[s][j - k] + dp[s - 1][k]) for k in range(1, j)
@@ -82,7 +82,7 @@ def upscaler(rates: List[int], instances_by_stage: Dict[int, List[dict]], model_
                 if s > 0 and dp[s-1][k][0] == math.inf:
                     continue
                 
-                heap = find_config_for_stage(rates[s], s, instances, model_params_by_stage, j - k, cache_map)
+                heap = find_config_for_stage(rates[s], queue_sizes[s], s, instances, model_params_by_stage, j - k, cache_map)
                 if heap is None:
                     continue
 
@@ -110,7 +110,7 @@ def upscaler(rates: List[int], instances_by_stage: Dict[int, List[dict]], model_
     return new_instances_by_stage
 
 
-def find_config_for_stage(rate, stage, instances, model_params_by_stage, latency_budget, cache_map):
+def find_config_for_stage(rate, queue_size, stage, instances, model_params_by_stage, latency_budget, cache_map):
     if cache_map.get((stage, latency_budget)):
         return cache_map[(stage, latency_budget)]
     
@@ -120,7 +120,7 @@ def find_config_for_stage(rate, stage, instances, model_params_by_stage, latency
         item = (item[0], item[1], {**item[2]})
         heappush(h, item)
     
-    while sum([ins[0] for ins in h]) < rate:
+    while sum([ins[0] for ins in h]) < queue_size + rate + 2 * (rate ** .5):
         action_taken = False
         for action in ["ib", "ic", "ig"]:
             item = heappop(h)
@@ -163,14 +163,14 @@ def find_config_for_stage(rate, stage, instances, model_params_by_stage, latency
         if action_taken is False:
             break
         
-    if sum([ins[0] for ins in h]) >= rate:
+    if sum([ins[0] for ins in h]) >= queue_size + rate + 2 * (rate ** 0.5):
         cache_map[(stage, latency_budget)] = h[:]
         return cache_map[(stage, latency_budget)]
     return None
 
 
 
-def downscaler(rates: List[int], instances_by_stage: Dict[int, List[dict]], model_params_by_stage: Dict[int, dict], pipeline_params: dict):
+def downscaler(rates: List[int], queue_sizes: List[int], instances_by_stage: Dict[int, List[dict]], model_params_by_stage: Dict[int, dict], pipeline_params: dict):
     slo_end = pipeline_params["SLO"] + 1
     dp = [[(None, -1) for _ in range(slo_end)] for _ in range(len(instances_by_stage))]
     for s in range(len(instances_by_stage)):
@@ -184,7 +184,7 @@ def downscaler(rates: List[int], instances_by_stage: Dict[int, List[dict]], mode
                 if s > 0 and dp[s-1][k][1] == -1:
                     continue
                 
-                new_instances = scale_down_action(rates[s], s, instances, model_params_by_stage, j - k)
+                new_instances = scale_down_action(rates[s], queue_sizes[s], s, instances, model_params_by_stage, j - k)
                 if new_instances is None:
                     continue
 
@@ -207,7 +207,7 @@ def downscaler(rates: List[int], instances_by_stage: Dict[int, List[dict]], mode
     return new_instances_by_stage
 
 
-def scale_down_action(rate, stage, instances, model_params_by_stage, latency_budget):
+def scale_down_action(rate, queue_size, stage, instances, model_params_by_stage, latency_budget):
     model_params = model_params_by_stage[stage]
     highest_tp = -1
     selected_instance = None
@@ -236,9 +236,46 @@ def scale_down_action(rate, stage, instances, model_params_by_stage, latency_bud
     if selected_instance["batch"] == 0:
         return None
     
+    initial_batch = selected_instance["batch"]
+    if selected_instance["gpu"] > 0:
+        while initial_batch > 0:
+            gpu_memory = calculate_gpu_memory(initial_batch, model_params)
+            memory_percentage = math.ceil((100 * gpu_memory / DEVICE_MEMORY) / GPU_SCALING_STEP) * GPU_SCALING_STEP
+            if selected_instance["gpu"] < memory_percentage:
+                initial_batch -= 1
+            else:
+                break
+
+    for _ in range(initial_batch):
+        if check_feasible(rate, selected_instance, model_params, latency_budget):
+            break
+        selected_instance["batch"] -= 1
+        
+    if selected_instance["batch"] == 0:
+        return None
     
+    selected_instance["batch_timeout"] = get_queuing(rate, selected_instance["batch"])
     instances[selected_index] = (get_throughput(selected_instance, model_params), instances[selected_index][1], selected_instance)
-    if sum([ins[0] for ins in instances]) >= rate:
+    if sum([ins[0] for ins in instances]) >= queue_size + rate + 2 * (rate ** .5):
+        return instances[:]
+    else:
+        for i in range(len(instances)):
+            if i == selected_index:
+                continue
+            instance = instances[i][2]
+            instance["batch"] += 1
+            while check_feasible(rate, instance, model_params, latency_budget):
+                requested_gpu_mem = calculate_gpu_memory(instance["batch"], model_params)
+                memory_percentage = math.ceil((100 * requested_gpu_mem / DEVICE_MEMORY) / GPU_SCALING_STEP) * GPU_SCALING_STEP
+                previous_gpu = instance["gpu"]
+                if previous_gpu > 0:
+                    if memory_percentage > previous_gpu:
+                        break
+                instance["batch"] += 1
+            instance["batch"] -= 1
+            instance["batch_timeout"] = get_queuing(rate, instance["batch"])
+            instances[i] = (get_throughput(instance, model_params), instances[i][1], instance)
+    if sum([ins[0] for ins in instances]) >= queue_size + rate + 2 * (rate ** .5):
         return instances[:]
     return None
 
