@@ -383,15 +383,15 @@ def query_metrics(prom_endpoint, event: Event):
                     f'histogram_quantile(0.{pl}, sum(rate({pipeline_name}_e2e_latency_bucket[{2}s])) by (le))'
                 ),
             )
-
+        models[f"queue_stage0"] = loop.run_in_executor(
+            None,
+            lambda: prom.get_instant(
+                f'histogram_quantile(0.99, sum(rate(queue_stage0_latency_bucket[{2}s])) by (le))'
+            )
+        )
         for s in range(num_stages):
             stage_name = pipeline_config["stages"][s]["stage_name"]
-            models[f"queue_stage{s}"] = loop.run_in_executor(
-                None,
-                lambda s=s: prom.get_instant(
-                    f'histogram_quantile(0.99, sum(rate(queue_stage{s}_latency_bucket[{2}s])) by (le))'
-                ),
-            )
+            
             models[f"{stage_name}_latency"] = loop.run_in_executor(
                 None,
                 lambda stage_name=stage_name: prom.get_instant(

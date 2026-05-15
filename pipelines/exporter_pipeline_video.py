@@ -26,13 +26,13 @@ queue_stage0_histogram = Histogram(
     "queue_stage0_latency", "queue stage0 latency", buckets=DEFAULT_BUCKETS
 )
 detector_histogram = Histogram(
-    "Detector_latency", "Detector latency", buckets=DEFAULT_BUCKETS
+    "detector_latency", "Detector latency", buckets=DEFAULT_BUCKETS
 )
 queue_stage1_histogram = Histogram(
     "queue_stage1_latency", "queue stage1 latency", buckets=DEFAULT_BUCKETS
 )
 classifier_histogram = Histogram(
-    "Classifier_latency", "Classifier latency", buckets=DEFAULT_BUCKETS
+    "classifier_latency", "Classifier latency", buckets=DEFAULT_BUCKETS
 )
 e2e_histogram = Histogram(
     "video_e2e_latency", "End-to-end video pipeline latency", buckets=DEFAULT_BUCKETS

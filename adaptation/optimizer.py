@@ -90,7 +90,7 @@ def upscaler(rates: List[int], queue_sizes: List[int], instances_by_stage: Dict[
                     new_cost += dp[s-1][k][0]
 
                 if new_cost < dp[s][j][0]:
-                    dp[s][j] = (new_cost, heap, k)                  
+                    dp[s][j] = (new_cost, heap, k)
 
     new_instances_by_stage = {}
     best_latency_budget = slo_end - 1
@@ -548,7 +548,7 @@ if __name__ == "__main__":
     print("-" * 50)
     
     t = time.perf_counter()
-    new_instances = upscaler([197, 104], [109, 0], instances_by_s, model_params_by_s, {"SLO": 500})
+    new_instances = upscaler([120, 104], [5, 0], instances_by_s, model_params_by_s, {"SLO": 500})
     print(new_instances, "upscaler took", time.perf_counter() - t)
     for s in new_instances:
         print("cost", s,get_cost(new_instances[s], model_params_by_s[s]))
@@ -583,7 +583,7 @@ if __name__ == "__main__":
     
     print("RightSizing")
     t = time.perf_counter()
-    new_instances = rightsizing([100, 100], model_params_by_s, {"SLO": 500})
+    new_instances = rightsizing([125, 125], model_params_by_s, {"SLO": 500})
     print(new_instances, "rightsizing took", time.perf_counter() - t)
     for s in new_instances:
         print("cost", s,get_cost(new_instances[s], model_params_by_s[s]))
