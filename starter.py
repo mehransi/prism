@@ -531,7 +531,7 @@ if __name__ == "__main__":
 
     if pipeline_name == "video":
         im = cv2.imread(f"./zidane.jpg")
-        im = cv2.resize(im, dsize=(256, 256), interpolation=cv2.INTER_CUBIC)
+        im = cv2.resize(im, dsize=(640, 640), interpolation=cv2.INTER_CUBIC)
         encoded = base64.b64encode(cv2.imencode(".jpeg", im)[1].tobytes()).decode("utf-8")
     else:
         raise NotImplementedError(f"Workload encoding not defined for pipeline {pipeline_name}")

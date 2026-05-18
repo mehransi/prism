@@ -293,8 +293,7 @@ class Server:
         model_loading, warmup = None, None
         new_mps = int(data.get("mps_percent", self.current_mps))  # Must pass 0 to disable!
         new_threading = int(data.get("threading", self.current_threading))
-        self.batch_size = int(data.get("batch_size", self.batch_size))
-        self.batch_timeout = int(data.get("batch_timeout", self.batch_timeout))
+        
         new_gpu_memory = int(data.get("gpu_memory", self.gpu_memory))
         if new_mps > 100 or new_mps < 0:
             return {"message": "Wrong MPS requested!"}
@@ -306,6 +305,8 @@ class Server:
             model_loading, warmup = await self.recycle_process(new_mps)
         
         torch.set_num_threads(new_threading)
+        self.batch_size = int(data.get("batch_size", self.batch_size))
+        self.batch_timeout = int(data.get("batch_timeout", self.batch_timeout))
         self.current_mps = new_mps
 
         return {
