@@ -16,6 +16,7 @@ torch.set_num_interop_threads(1)
 
 DEVICE_CPU = "cpu"
 DEVICE_GPU = "cuda:0"
+_IPC_BUF_CAPACITY = 2 * 1024 * 1024
 
 
 class Server:
@@ -33,7 +34,8 @@ class Server:
         torch.set_num_threads(1)
         self.__class__.ipc_enabled = True
         self.model = None
-        self._ipc_handle_path = f"/dev/shm/model_server_ipc_{os.getpid()}.pkl"
+        self._ipc_buf = mp.Array('B', _IPC_BUF_CAPACITY, lock=False)
+        self._ipc_size = mp.Value('i', 0, lock=False)
         self.conn_lock = asyncio.Lock()
     
     @classmethod
@@ -158,7 +160,7 @@ class Server:
         parent_conn, child_conn = mp.Pipe()
         p = mp.Process(
             target=self.__class__.worker, 
-            args=(self.gpu_memory, self.model, child_conn, self._ipc_handle_path)
+            args=(self.gpu_memory, self.model, child_conn, self._ipc_buf, self._ipc_size)
         )
         p.start()
         return p, parent_conn
@@ -168,7 +170,7 @@ class Server:
         return
     
     @classmethod
-    def worker(cls, gpu_memory, gpu_model, conn, ipc_handle_path: str):
+    def worker(cls, gpu_memory, gpu_model, conn, ipc_buf, ipc_size):
         while True:
             if gpu_model is None:
                 break
@@ -180,15 +182,15 @@ class Server:
                 print("memory requirement", gpu_memory)
                 os.environ["CUDA_MPS_PINNED_DEVICE_MEM_LIMIT"] = f"0={gpu_memory}MiB"
 
-                if not os.path.exists(ipc_handle_path):
+                if ipc_size.value == 0:
                     gpu_model.to(DEVICE_GPU)
                     buf = io.BytesIO()
                     ForkingPickler(buf, pickle.HIGHEST_PROTOCOL).dump(gpu_model)
-                    with open(ipc_handle_path, 'wb') as f:
-                        f.write(buf.getvalue())
+                    data = buf.getvalue()
+                    ipc_buf[:len(data)] = data
+                    ipc_size.value = len(data)
                 else:
-                    with open(ipc_handle_path, 'rb') as f:
-                        gpu_model = pickle.loads(f.read())
+                    gpu_model = pickle.loads(bytes(ipc_buf[:ipc_size.value]))
                     print("ipc zero-copy load")
                 
                 model_loading = round(time.perf_counter() - t, 3)
@@ -209,10 +211,7 @@ class Server:
                         print("received deactivate")
                         delete_ipc = req.split(",")[1]
                         if delete_ipc == "true":
-                            try:
-                                os.remove(ipc_handle_path)
-                            except OSError:
-                                pass
+                            ipc_size.value = 0
                         del gpu_model
                         gpu_model = None
                         conn.close()
