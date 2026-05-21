@@ -6,6 +6,9 @@ from aiohttp import ClientSession, web
 
 import time
 import json
+import io
+import pickle
+from torch.multiprocessing.reductions import ForkingPickler
 
 
 torch.set_num_interop_threads(1)
@@ -30,7 +33,7 @@ class Server:
         torch.set_num_threads(1)
         self.__class__.ipc_enabled = True
         self.model = None
-        self.model_ipc_queue = mp.Queue()
+        self._ipc_handle_path = f"/dev/shm/model_server_ipc_{os.getpid()}.pkl"
         self.conn_lock = asyncio.Lock()
     
     @classmethod
@@ -61,7 +64,7 @@ class Server:
         asyncio.create_task(self.main_loop())
         print("warmup", t, next(self.model.parameters()).device)
         
-    
+
     async def main_loop(self):
         while True:
             await asyncio.sleep(0.002)
@@ -153,10 +156,9 @@ class Server:
     
     def start_worker(self):
         parent_conn, child_conn = mp.Pipe()
-        # print("model on parent", id(self.model), next(self.model.parameters()).device, list(self.model.parameters())[0].data_ptr())
         p = mp.Process(
             target=self.__class__.worker, 
-            args=(self.gpu_memory, self.model, child_conn, self.model_ipc_queue)
+            args=(self.gpu_memory, self.model, child_conn, self._ipc_handle_path)
         )
         p.start()
         return p, parent_conn
@@ -166,7 +168,7 @@ class Server:
         return
     
     @classmethod
-    def worker(cls, gpu_memory, gpu_model, conn, ipc_queue: mp.Queue):
+    def worker(cls, gpu_memory, gpu_model, conn, ipc_handle_path: str):
         while True:
             if gpu_model is None:
                 break
@@ -176,23 +178,18 @@ class Server:
                 cls.after_gpu_active()
 
                 print("memory requirement", gpu_memory)
-                os.environ["CUDA_MPS_PINNED_DEVICE_MEM_LIMIT"] = f"0={gpu_memory}MiB"  # torch.OutOfMemoryError:
+                os.environ["CUDA_MPS_PINNED_DEVICE_MEM_LIMIT"] = f"0={gpu_memory}MiB"
 
-                # total_memory = torch.cuda.get_device_properties(device=None).total_memory
-                # memory_fraction = min(1, float(cls.memory_requirement * 1024 * 1024) / total_memory)
-                # torch.cuda.set_per_process_memory_fraction(memory_fraction, device=None)  # Maybe max of memory_fraction and the MPS_Percentage?
-                
-                if ipc_queue.empty():
-                    # print("model on worker", id(gpu_model), next(gpu_model.parameters()).device, list(gpu_model.parameters())[0].data_ptr())
-                    gpu_model.to(DEVICE_GPU)  # C-o-W on Linux!
-                    # Handled by CUDA IPC. A tensor passed by IPC can not be put again in the queue. Only one zero-copy possible!
-                    ipc_queue.put(gpu_model)
+                if not os.path.exists(ipc_handle_path):
+                    gpu_model.to(DEVICE_GPU)
+                    buf = io.BytesIO()
+                    ForkingPickler(buf, pickle.HIGHEST_PROTOCOL).dump(gpu_model)
+                    with open(ipc_handle_path, 'wb') as f:
+                        f.write(buf.getvalue())
                 else:
-                    # Handled by CUDA IPC.
-                    gpu_model = ipc_queue.get()
-                    print("ipc_queue get")
-                
-                # print("model on worker, 2", id(gpu_model), next(gpu_model.parameters()).device, list(gpu_model.parameters())[0].data_ptr())
+                    with open(ipc_handle_path, 'rb') as f:
+                        gpu_model = pickle.loads(f.read())
+                    print("ipc zero-copy load")
                 
                 model_loading = round(time.perf_counter() - t, 3)
                 print("model loading took", model_loading)
@@ -206,7 +203,6 @@ class Server:
                 conn.send([model_loading, warmup_time])
                 
                 torch.set_num_threads(1)
-                # Simulate doing inference
                 while True:
                     req = conn.recv()
                     if type(req) is str and req.startswith("deactivate"):
@@ -214,8 +210,8 @@ class Server:
                         delete_ipc = req.split(",")[1]
                         if delete_ipc == "true":
                             try:
-                                ipc_queue.get_nowait()
-                            except:
+                                os.remove(ipc_handle_path)
+                            except OSError:
                                 pass
                         del gpu_model
                         gpu_model = None
