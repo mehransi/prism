@@ -23,6 +23,7 @@ from optimizer import (
     calculate_gpu_memory,
 )
 
+project_name = "adaip"
 
 def _load_indexed_dict(env_var: str) -> dict:
     raw = json.loads(os.environ[env_var])
@@ -65,7 +66,7 @@ class PipelineAdapter:
 
         self.__thread_executor = ThreadPoolExecutor(max_workers=5 * self.num_stages)
 
-        self.redis_key = f"vcg-pipeline-{self.pipeline_name}"
+        self.redis_key = f"{project_name}-pipeline-{self.pipeline_name}"
         # current_state is {stage_idx (int): [instance_dicts]}
         self.current_state: dict = self.get_state_from_redis()
 
@@ -134,7 +135,7 @@ class PipelineAdapter:
         )
 
         # Stabilization: only scale down after N consecutive low-load decisions.
-        if self._is_over_provisioned(rates):
+        if self._is_over_provisioned(rates, queue_sizes):
             if self.vertical_stabilization_counter < self.vertical_stabilization:
                 self.vertical_stabilization_counter += 1
                 return
@@ -143,7 +144,7 @@ class PipelineAdapter:
         new_state = None
         scaled_in_stage = None
 
-        if self._is_over_provisioned(rates):
+        if self._is_over_provisioned(rates, queue_sizes):
             # Try a per-stage scale-in: if any stage has avg-cpu near min_cpu and
             # removing one replica still meets the rate, drop one pod from that stage.
             scaled_in_stage = self._try_pick_scale_in_stage(rates)
@@ -182,7 +183,7 @@ class PipelineAdapter:
                 new_state = {
                     i: [
                         {**ins, "cpu": 1, "gpu": self.model_params_by_stage[i]["max_gpu"], "batch": self.model_params_by_stage[i]["max_gpu_batch"]}
-                         if current_tp[i] < rates[i] 
+                         if current_tp[i] < rates[i] + 2 * (rates[i] ** 0.5) + queue_sizes[i]
                          else {**ins}
                         for ins in self.current_state[i]
                     ]
@@ -211,14 +212,14 @@ class PipelineAdapter:
         )
     
 
-    def _is_over_provisioned(self, rates: list[int]) -> bool:
+    def _is_over_provisioned(self, rates: list[int], queue_sizes: list[int]) -> bool:
         res = True
         for s in range(self.num_stages):
             stage_tp = sum(
                 get_throughput(x, self.model_params_by_stage[s])
                 for x in self.current_state[s]
             )
-            if stage_tp <= rates[s] + 2 * (rates[s] ** 0.5):
+            if stage_tp <= rates[s] + 2 * (rates[s] ** 0.5) + queue_sizes[s]:
                 res = False
                 break
         return res
@@ -678,15 +679,15 @@ async def initialize(request):
 
 
 async def export_cost(request):
-    content = "# HELP vcg_cost Cost of instances' resources per stage.\n"
-    content += "# TYPE vcg_cost gauge\n"
+    content = f"# HELP {project_name}_cost Cost of instances' resources per stage.\n"
+    content += f"# TYPE {project_name}_cost gauge\n"
     for s in range(adapter.num_stages):
         instances = adapter.current_state.get(s, [])
         if not instances:
             continue
         stage_cost = get_cost(instances, adapter.model_params_by_stage[s])
         content += (
-            f'vcg_cost{{pipeline="{adapter.pipeline_name}",stage="{s}"}} {stage_cost}\n'
+            f'{project_name}_cost{{pipeline="{adapter.pipeline_name}",stage="{s}"}} {stage_cost}\n'
         )
     return web.Response(body=content)
 

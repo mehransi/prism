@@ -3,7 +3,7 @@
     "vertical_stabilization": 5,
     "stages": [
         {
-            "stage_name": "video-detector",
+            "stage_name": "detector",
             "port": 8000,
             "model_params": {
                 "base_gpu": 10,
@@ -61,7 +61,7 @@
             ]
         },
         {
-            "stage_name": "video-classifier",
+            "stage_name": "classifier",
             "port": 8000,
             "model_params": {
                 "base_gpu": 10,

@@ -107,8 +107,10 @@ def latency_gpu(g, b, mp):
 
 def stage_latency(instance, mp):
     if instance["gpu"] > 0:
-        return latency_gpu(instance["gpu"], instance["batch"], mp)
-    return latency_cpu(instance["cpu"], instance["batch"], mp)
+        lat =  latency_gpu(instance["gpu"], instance["batch"], mp)
+    else:
+        lat = latency_cpu(instance["cpu"], instance["batch"], mp)
+    return lat + 3 # Consider 3ms for queue and network overhead
 
 
 def stage_throughput(instance, mp):
@@ -383,15 +385,15 @@ def query_metrics(prom_endpoint, event: Event):
                     f'histogram_quantile(0.{pl}, sum(rate({pipeline_name}_e2e_latency_bucket[{2}s])) by (le))'
                 ),
             )
-
+        models[f"queue_stage0"] = loop.run_in_executor(
+            None,
+            lambda: prom.get_instant(
+                f'histogram_quantile(0.99, sum(rate(queue_stage0_latency_bucket[{2}s])) by (le))'
+            )
+        )
         for s in range(num_stages):
             stage_name = pipeline_config["stages"][s]["stage_name"]
-            models[f"queue_stage{s}"] = loop.run_in_executor(
-                None,
-                lambda s=s: prom.get_instant(
-                    f'histogram_quantile(0.99, sum(rate(queue_stage{s}_latency_bucket[{2}s])) by (le))'
-                ),
-            )
+            
             models[f"{stage_name}_latency"] = loop.run_in_executor(
                 None,
                 lambda stage_name=stage_name: prom.get_instant(
@@ -531,7 +533,7 @@ if __name__ == "__main__":
 
     if pipeline_name == "video":
         im = cv2.imread(f"./zidane.jpg")
-        im = cv2.resize(im, dsize=(256, 256), interpolation=cv2.INTER_CUBIC)
+        im = cv2.resize(im, dsize=(640, 640), interpolation=cv2.INTER_CUBIC)
         encoded = base64.b64encode(cv2.imencode(".jpeg", im)[1].tobytes()).decode("utf-8")
     else:
         raise NotImplementedError(f"Workload encoding not defined for pipeline {pipeline_name}")
