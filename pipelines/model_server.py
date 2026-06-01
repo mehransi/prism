@@ -151,12 +151,35 @@ class Server:
     def get_next_target_data(cls, pred):
         return pred
     
+    def start_gpu_model_owner(self):
+        parent_conn, child_conn = mp.Pipe()
+        # print("model on parent", id(self.model), next(self.model.parameters()).device, list(self.model.parameters())[0].data_ptr())
+        p = mp.Process(
+            target=self.__class__.gpu_model_owner, 
+            args=(self.model, child_conn, self.model_ipc_queue)
+        )
+        p.start()
+        return p, parent_conn
+    
+    @classmethod
+    def gpu_model_owner(cls, gpu_model, conn, ipc_queue: mp.Queue):
+        gpu_model.to(DEVICE_GPU)
+        conn.send("ready")
+        while True:
+            msg: str = conn.recv() # blocking
+            if msg == "populate":
+                ipc_queue.put(gpu_model)
+                conn.send("done")
+            elif msg == "deactivate":
+                del gpu_model
+                break
+    
     def start_worker(self):
         parent_conn, child_conn = mp.Pipe()
         # print("model on parent", id(self.model), next(self.model.parameters()).device, list(self.model.parameters())[0].data_ptr())
         p = mp.Process(
             target=self.__class__.worker, 
-            args=(self.gpu_memory, self.model, child_conn, self.model_ipc_queue)
+            args=(self.gpu_memory, child_conn, self.model_ipc_queue)
         )
         p.start()
         return p, parent_conn
@@ -166,10 +189,8 @@ class Server:
         return
     
     @classmethod
-    def worker(cls, gpu_memory, gpu_model, conn, ipc_queue: mp.Queue):
+    def worker(cls, gpu_memory, conn, ipc_queue: mp.Queue):
         while True:
-            if gpu_model is None:
-                break
             msg: str = conn.recv()  # blocking
             if msg == "activate":
                 t = time.perf_counter()
@@ -177,20 +198,10 @@ class Server:
 
                 print("memory requirement", gpu_memory)
                 os.environ["CUDA_MPS_PINNED_DEVICE_MEM_LIMIT"] = f"0={gpu_memory}MiB"  # torch.OutOfMemoryError:
-
-                # total_memory = torch.cuda.get_device_properties(device=None).total_memory
-                # memory_fraction = min(1, float(cls.memory_requirement * 1024 * 1024) / total_memory)
-                # torch.cuda.set_per_process_memory_fraction(memory_fraction, device=None)  # Maybe max of memory_fraction and the MPS_Percentage?
-                
-                if ipc_queue.empty():
-                    # print("model on worker", id(gpu_model), next(gpu_model.parameters()).device, list(gpu_model.parameters())[0].data_ptr())
-                    gpu_model.to(DEVICE_GPU)  # C-o-W on Linux!
-                    # Handled by CUDA IPC. A tensor passed by IPC can not be put again in the queue. Only one zero-copy possible!
-                    ipc_queue.put(gpu_model)
-                else:
-                    # Handled by CUDA IPC.
-                    gpu_model = ipc_queue.get()
-                    print("ipc_queue get")
+             
+                # Handled by CUDA IPC.
+                gpu_model = ipc_queue.get()
+                print("ipc_queue get")
                 
                 # print("model on worker, 2", id(gpu_model), next(gpu_model.parameters()).device, list(gpu_model.parameters())[0].data_ptr())
                 
@@ -211,16 +222,8 @@ class Server:
                     req = conn.recv()
                     if type(req) is str and req.startswith("deactivate"):
                         print("received deactivate")
-                        delete_ipc = req.split(",")[1]
-                        if delete_ipc == "true":
-                            try:
-                                ipc_queue.get_nowait()
-                            except:
-                                pass
-                        del gpu_model
-                        gpu_model = None
                         conn.close()
-                        break
+                        return
                     else:
                         batch = []
                         arrival_time = time.time()
@@ -262,6 +265,17 @@ class Server:
             old_conn = self.mps_conn
             old_proc = self.mps_proc
         if new_percent:
+            if not self.current_mps:
+                gop, goconn = await loop.run_in_executor(None, self.start_gpu_model_owner)
+                msg = await loop.run_in_executor(None, goconn.recv)
+                assert msg == "ready", f"Wrong message received from the GPU model owner. {msg}"
+                self.goconn = goconn
+                self.gop = gop
+                
+            await loop.run_in_executor(None, self.goconn.send, "populate")
+            msg = await loop.run_in_executor(None, self.goconn.recv)
+            assert msg == "done", f"Wrong message received from the GPU model owner. {msg}"
+            
             os.environ["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = str(new_percent)
             p, conn = await loop.run_in_executor(None, self.start_worker)
             await loop.run_in_executor(None, conn.send, "activate")
@@ -279,6 +293,12 @@ class Server:
             await loop.run_in_executor(None, old_proc.join)
             await loop.run_in_executor(None, old_conn.close)
             print("here join deactivate")
+            if not new_percent:
+                await loop.run_in_executor(None, self.goconn.send, f"deactivate")
+                await loop.run_in_executor(None, self.gop.join)
+                await loop.run_in_executor(None, self.goconn.close)
+                print("here gop closed")
+                
         
         return model_loading, warmup
     
