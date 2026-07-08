@@ -90,7 +90,7 @@ async def export_request_count(request):
     return web.Response(body=content)
 
 
-app = web.Application()
+app = web.Application(client_max_size=int(os.getenv("QUEUE_MAX_BODY", str(1024 ** 3))))
 routes = [
     web.post("/submit", submit),
     web.post("/fetch", fetch)

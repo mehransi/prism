@@ -5,7 +5,7 @@ import numpy as np
 import cv2
 import torch
 
-from torchvision.models import resnet50, ResNet50_Weights
+from torchvision.models import resnet34, ResNet34_Weights, resnet50, ResNet50_Weights
 from aiohttp import web
 from PIL import Image
 
@@ -16,8 +16,13 @@ class Classifier(Server):
 
     @classmethod
     def load_model(cls):
-        w = ResNet50_Weights.IMAGENET1K_V2
-        model = resnet50(weights=w)
+        variant = os.getenv("MODEL_VARIANT", "resnet50")
+        if variant == "resnet34":
+            w = ResNet34_Weights.IMAGENET1K_V1
+            model = resnet34(weights=w)
+        else:
+            w = ResNet50_Weights.IMAGENET1K_V2
+            model = resnet50(weights=w)
         model.eval()
         cls.transformer = w.transforms()
         cls.categories = w.meta["categories"]

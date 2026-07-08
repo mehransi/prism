@@ -1,0 +1,19 @@
+{
+    "name": "video-classifier-container",
+    "image": "mehransi/main:adaip-video-classifier",
+    "request_mem": "2Gi",
+    "limit_mem": "2Gi",
+    "image_pull_policy": "Always",
+    "volume_mounts": [
+        {"mount_path": "/tmp/nvidia-mps", "name": "mps-pipe"}
+    ],
+    "env_vars": {
+        "NEXT_TARGET_ENDPOINT": "",
+        "QUEUE_ENDPOINT": "",
+        "PORT": "8000",
+        "PYTHONUNBUFFERED": "1",
+        "NVIDIA_VISIBLE_DEVICES": "all",
+        "MODEL_VARIANT": "resnet34"
+    },
+    "container_ports": [8000]
+}

@@ -1,0 +1,19 @@
+{
+    "name": "video-detector-container",
+    "image": "mehransi/main:adaip-video-detector",
+    "request_mem": "4Gi",
+    "limit_mem": "4Gi",
+    "image_pull_policy": "Always",
+    "volume_mounts": [
+        {"mount_path": "/tmp/nvidia-mps", "name": "mps-pipe"}
+    ],
+    "env_vars": {
+        "NEXT_TARGET_ENDPOINT": "",
+        "QUEUE_ENDPOINT": "",
+        "PORT": "8000",
+        "YOLO_OFFLINE": "true",
+        "PYTHONUNBUFFERED": "1",
+        "NVIDIA_VISIBLE_DEVICES": "all"
+    },
+    "container_ports": [8000]
+}

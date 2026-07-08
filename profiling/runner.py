@@ -20,17 +20,19 @@ dirname = os.path.dirname(__file__)
 namespace = "mehran"
 model_name_cc = sys.argv[1]
 model_name = model_name_cc.lower()
+model_variant = sys.argv[2]
 QUEUE_PORT = 8000
 EXPORTER_IP = os.environ["NODE_IP"]
 EXPORTER_PORT = 8008
 MODEL_PORT = 8000
 
-with open(f"{dirname}/{model_name}.json") as f:
+with open(f"{dirname}/../experiment_params/{model_name}.json") as f:
     container_config = json.load(f)
 
 gpu_mem_stats = {
     "detector": dict(constant=311, per_batch=63),  # FIXME: Make sure consistent with the model params
-    "classifier": dict(constant=353, per_batch=19.5),  # FIXME: Make sure consistent with the model params
+    "classifier": dict(constant=340, per_batch=13)
+    # "classifier": dict(constant=353, per_batch=19.5), ResNet50 # FIXME: Make sure consistent with the model params
 }
 
 project_name = "adaip"
@@ -75,6 +77,7 @@ def deploy_queue():
 
 
 def deploy_model(queue_endpoint):
+    container_config["env_vars"]["MODEL_VARIANT"] = model_variant
     container_config["env_vars"]["QUEUE_ENDPOINT"] = f"http://{queue_endpoint}"
     container_config["env_vars"]["NEXT_TARGET_ENDPOINT"] = f"http://{EXPORTER_IP}:{EXPORTER_PORT}"
     create_pod(
