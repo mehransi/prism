@@ -6,6 +6,7 @@ import os
 import random
 import sys
 import string
+import threading
 import time
 from aiohttp import ClientSession, web
 from concurrent.futures import ThreadPoolExecutor
@@ -21,9 +22,11 @@ from optimizer import (
     get_throughput,
     get_cost,
     calculate_gpu_memory,
+    base_gpu_latency_seconds,
 )
 
 project_name = "adaip"
+NODE_CHANGED_CHANNEL = "adaip-node-changed"
 
 def _load_indexed_dict(env_var: str) -> dict:
     raw = json.loads(os.environ[env_var])
@@ -40,6 +43,7 @@ class PipelineAdapter:
         self.k8s_namespace = os.environ["K8S_NAMESPACE"]
         self.pipeline_slo = int(os.environ["LATENCY_SLO"])
         self.scale_out_threshold = float(os.getenv("SCALE_OUT_THRESHOLD", 0.7))
+        self.interference_delta_threshold = float(os.getenv("INTERFERENCE_DELTA_THRESHOLD", "0.05"))
         self.model_params_by_stage = _load_indexed_dict("MODEL_PARAMS_BY_STAGE")
         self.container_config_by_stage = _load_indexed_dict("CONTAINER_CONFIG_BY_STAGE")
         self.pod_volumes_by_stage = _load_indexed_dict("POD_VOLUMES_BY_STAGE")
@@ -70,6 +74,13 @@ class PipelineAdapter:
         # current_state is {stage_idx (int): [instance_dicts]}
         self.current_state: dict = self.get_state_from_redis()
 
+        # Interference tracking: nodes whose deployment state changed since we
+        # last refreshed their instances' interference delta. Populated by a
+        # background thread subscribed to the scheduler's node-changed channel.
+        self.dirty_nodes: set = set()
+        self.dirty_lock = threading.Lock()
+        self._start_node_event_subscriber()
+
         logging.basicConfig(level=logging.INFO, stream=sys.stderr)
         self.logger = logging.getLogger(__name__)
 
@@ -80,6 +91,109 @@ class PipelineAdapter:
             return {}
         loaded = json.loads(raw)
         return {int(k): v for k, v in loaded.items()}
+
+    # ------------------------------------------------------------------ #
+    # Interference tracking                                              #
+    # ------------------------------------------------------------------ #
+
+    def _start_node_event_subscriber(self):
+        """Subscribe to scheduler node-changed events in a daemon thread.
+
+        Each event marks a node dirty so the next adaptation cycle re-queries
+        the scheduler for the interference delta of instances on that node.
+        """
+        def _run():
+            while True:
+                try:
+                    pubsub = self.redis.pubsub()
+                    pubsub.subscribe(NODE_CHANGED_CHANNEL)
+                    for message in pubsub.listen():
+                        if message.get("type") != "message":
+                            continue
+                        node = message["data"]
+                        if isinstance(node, bytes):
+                            node = node.decode()
+                        with self.dirty_lock:
+                            self.dirty_nodes.add(node)
+                except Exception:
+                    time.sleep(1)
+
+        thread = threading.Thread(target=_run, daemon=True)
+        thread.start()
+
+    def _interference_descriptor(self, stage_idx: int, instance: dict) -> dict:
+        mp = self.model_params_by_stage[stage_idx]
+        return {
+            "node": instance.get("node"),
+            "pod_name": instance["name"],
+            "namespace": self.k8s_namespace,
+            "model": mp.get("model"),
+            "batch": instance["batch"],
+            "gpu": instance.get("gpu", 0),
+            "seq": mp.get("seq_len", 0),
+            "out": mp.get("output_len", 0),
+            "latency": base_gpu_latency_seconds(instance, mp),
+        }
+
+    async def register_workload(self, stage_idx: int, instance: dict):
+        """Register/refresh an instance's interference descriptor with the scheduler."""
+        if instance.get("node") is None:
+            return
+        try:
+            async with ClientSession() as session:
+                async with session.post(
+                    f"http://{self.scheduler_endpoint}/register_workload",
+                    json=self._interference_descriptor(stage_idx, instance),
+                ) as response:
+                    await response.json()
+        except Exception as e:
+            self.logger.info(
+                f"datetime={str(datetime.now())}, register_workload failed stage {stage_idx}. "
+                f"name: {instance.get('name')}, error: {e}"
+            )
+
+    async def _fetch_delta(self, stage_idx: int, instance: dict):
+        try:
+            async with ClientSession() as session:
+                async with session.post(
+                    f"http://{self.scheduler_endpoint}/interference",
+                    json=self._interference_descriptor(stage_idx, instance),
+                ) as response:
+                    data = await response.json()
+                    new_delta = float(data.get("delta", 0.0))
+        except Exception:
+            instance.setdefault("interference_delta", 0.0)
+            return
+
+        old_delta = instance.get("interference_delta")
+        if (
+            old_delta is not None
+            and abs(new_delta - old_delta) < self.interference_delta_threshold
+        ):
+            return
+        instance["interference_delta"] = new_delta
+
+    async def refresh_interference(self):
+        with self.dirty_lock:
+            dirty = set(self.dirty_nodes)
+
+        tasks = []
+        for s in range(self.num_stages):
+            for instance in self.current_state.get(s, []):
+                if instance.get("gpu", 0) <= 0:
+                    instance["interference_delta"] = 0.0
+                    continue
+                node = instance.get("node")
+                if node is None:
+                    continue
+                if node in dirty or "interference_delta" not in instance:
+                    tasks.append(self._fetch_delta(s, instance))
+
+        if tasks:
+            await asyncio.gather(*tasks)
+
+        with self.dirty_lock:
+            self.dirty_nodes -= dirty
 
     async def initialize(self, data: dict):
         """Bring up the initial set of replicas for every stage.
@@ -105,6 +219,8 @@ class PipelineAdapter:
 
     async def adapt(self):
         start_time = time.perf_counter()
+
+        await self.refresh_interference()
 
         rates = await asyncio.gather(*(self.get_current_rps(i) for i in range(self.num_stages)))
         for i in range(1, self.num_stages):
@@ -470,6 +586,18 @@ class PipelineAdapter:
     def generate_pod_name(self, stage_idx: int) -> str:
         return f"{self.stage_names[stage_idx]}-{''.join(random.choices(string.ascii_lowercase + string.digits, k=5))}"
 
+    def _interference_annotations(self, stage_idx: int, instance_config: dict) -> dict:
+        mp = self.model_params_by_stage[stage_idx]
+        if not mp.get("model") or instance_config.get("gpu", 0) <= 0:
+            return {}
+        return {
+            f"{project_name}.interference/model": mp["model"],
+            f"{project_name}.interference/batch": str(instance_config["batch"]),
+            f"{project_name}.interference/seq": str(mp.get("seq_len", 0)),
+            f"{project_name}.interference/out": str(mp.get("output_len", 0)),
+            f"{project_name}.interference/latency": str(base_gpu_latency_seconds(instance_config, mp)),
+        }
+
     async def create_pod(self, stage_idx: int, instance_config: dict):
         if instance_config.get("name") is None:
             instance_config["name"] = self.generate_pod_name(stage_idx)
@@ -499,6 +627,7 @@ class PipelineAdapter:
                 annotations={
                     "gpu.mps/request": str(instance_config.get("gpu", 0)),
                     "cpu.cores/request": str(instance_config["cpu"]),
+                    **self._interference_annotations(stage_idx, instance_config),
                 },
                 labels=pod_labels,
             ),
@@ -513,6 +642,7 @@ class PipelineAdapter:
             )
             if pod["pod_ip"] and pod["pod_ip"].lower() != "none":
                 break
+        instance_config["node"] = pod.get("node")
         pod_wait_for_ip_time = time.perf_counter() - t
         t = time.perf_counter()
         while True:
@@ -537,6 +667,7 @@ class PipelineAdapter:
             self.current_state.setdefault(stage_idx, [])
             self.current_state[stage_idx].append(instance_config)
             self.redis.set(self.redis_key, json.dumps(self.current_state))
+        await self.register_workload(stage_idx, instance_config)
         pod_initialization_time = time.perf_counter() - t
         self.logger.info(
             f"datetime={str(datetime.now())}, New pod created stage {stage_idx}. "
@@ -564,6 +695,7 @@ class PipelineAdapter:
 
     async def crupdate(self, stage_idx: int, pod_info: dict, new_config: dict):
         t = time.perf_counter()
+        mp = self.model_params_by_stage[stage_idx]
         async with ClientSession() as session:
             async with session.post(
                 f"http://{self.scheduler_endpoint}/crupdate",
@@ -572,6 +704,11 @@ class PipelineAdapter:
                     "cpu": new_config["cpu"],
                     "gpu": new_config["gpu"],
                     "namespace": self.k8s_namespace,
+                    "model": mp["model"],
+                    "batch": new_config["batch"],
+                    "seq": mp.get("seq_len", 0),
+                    "out": mp.get("output_len", 0),
+                    "latency": base_gpu_latency_seconds(new_config, mp),
                 },
             ) as response:
                 response = await response.json()
@@ -632,6 +769,8 @@ class PipelineAdapter:
                 (x for x in self.current_state[stage_idx] if x["name"] == new_config["name"]),
                 None,
             )
+            if new_config.get("node") is None and prev_state is not None:
+                new_config["node"] = prev_state.get("node")
             self.current_state[stage_idx] = [
                 x for x in self.current_state[stage_idx] if x["name"] != new_config["name"]
             ]
@@ -668,7 +807,6 @@ class PipelineAdapter:
 
 
 adapter = PipelineAdapter()
-
 
 async def initialize(request):
     data = await request.json()

@@ -48,10 +48,23 @@ def get_latency(instance: dict, model_params: dict) -> float:
             instance["gpu"], instance["batch"], model_params["base_gpu"],
             model_params["alpha_gpu"], model_params["beta_gpu"], model_params["ppg"]
         )
+
+        lat *= 1.0 + float(instance.get("interference_delta", 0.0))
     else:
         lat = latency_cpu(instance["cpu"], instance["batch"], model_params)
 
     return lat + 3  # Add 3ms for network overheads
+
+
+def base_gpu_latency_seconds(instance: dict, model_params: dict) -> float:
+
+    if instance.get("gpu", 0) <= 0:
+        return 0.0
+    lat_ms = latency_gpu(
+        instance["gpu"], instance["batch"], model_params["base_gpu"],
+        model_params["alpha_gpu"], model_params["beta_gpu"], model_params["ppg"]
+    )
+    return lat_ms / 1000.0
 
 
 def get_cost(instance_list: list, model_params: dict) -> float:

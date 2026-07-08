@@ -46,6 +46,8 @@ if adapter_type in ["fa2-gpu", project_name, "rs"]:
 
 with open(f"experiment_params/{pipeline_name}.json") as f:
     pipeline_config = json.load(f)
+    for stage in pipeline_config["stages"]:
+        stage["container_config"] = json.load(open(f"experiment_params/{stage['stage_name']}.json"))
 
 
 STD_ADDITION = 2
@@ -87,8 +89,12 @@ else:
     workload = wl
 
 
-SLO = pipeline_config["SLO"]
+SLO = pipeline_config.get("SLO") or (pipeline_config["ttft"] + pipeline_config["tpot"])
 num_stages = len(pipeline_config["stages"])
+
+TTFT_SLO = pipeline_config.get("ttft")
+TPOT_SLO = pipeline_config.get("tpot")
+IS_LLM = TTFT_SLO is not None and TPOT_SLO is not None
 
 
 def latency_cpu(c, b, mp):
@@ -401,6 +407,15 @@ def query_metrics(prom_endpoint, event: Event):
                 ),
             )
 
+        if IS_LLM:
+            for m in ["ttft", "tpot"]:
+                models[m] = loop.run_in_executor(
+                    None,
+                    lambda m=m: prom.get_instant(
+                        f'histogram_quantile(0.99, sum(rate(llm_{m}_latency_bucket[{2}s])) by (le))'
+                    ),
+                )
+
         cost = loop.run_in_executor(
             None,
             lambda: prom.get_instant(
@@ -420,13 +435,29 @@ def query_metrics(prom_endpoint, event: Event):
             lambda: prom.get_instant(f'queue_requests_total{{stage="stage-0"}}'),
         )
 
-        within_slo = loop.run_in_executor(
-            None,
-            lambda: prom.get_instant(
-                f'sum(rate({pipeline_name}_e2e_latency_bucket{{le="{SLO / 1000}"}}[2s])) / '
-                f'sum(rate({pipeline_name}_e2e_latency_count[2s]))'
-            ),
-        )
+        if IS_LLM:
+            within_ttft = loop.run_in_executor(
+                None,
+                lambda: prom.get_instant(
+                    f'sum(rate(llm_ttft_latency_bucket{{le="{TTFT_SLO / 1000}"}}[2s])) / '
+                    f'sum(rate(llm_ttft_latency_count[2s]))'
+                ),
+            )
+            within_tpot = loop.run_in_executor(
+                None,
+                lambda: prom.get_instant(
+                    f'sum(rate(llm_tpot_latency_bucket{{le="{TPOT_SLO / 1000}"}}[2s])) / '
+                    f'sum(rate(llm_tpot_latency_count[2s]))'
+                ),
+            )
+        else:
+            within_slo = loop.run_in_executor(
+                None,
+                lambda: prom.get_instant(
+                    f'sum(rate({pipeline_name}_e2e_latency_bucket{{le="{SLO / 1000}"}}[2s])) / '
+                    f'sum(rate({pipeline_name}_e2e_latency_count[2s]))'
+                ),
+            )
 
         processed_rate = loop.run_in_executor(
             None,
@@ -445,17 +476,22 @@ def query_metrics(prom_endpoint, event: Event):
         for m in models.keys():
             models[m] = _get_value(await models[m])
 
-        return {
+        result = {
             **percentiles,
             **models,
             "cost": _get_value(await cost),
             "rate": _get_value(await rate),
             "total_requests": _get_value(await total_requests),
-            "within_slo": _get_value(await within_slo),
             "processed_rate": _get_value(await processed_rate),
             "drop_rate": _get_value(await drop_rate),
             "timestamp": datetime.now().isoformat(),
         }
+        if IS_LLM:
+            result["within_ttft"] = _get_value(await within_ttft)
+            result["within_tpot"] = _get_value(await within_tpot)
+        else:
+            result["within_slo"] = _get_value(await within_slo)
+        return result
 
     prom = PrometheusClient(prom_endpoint)
     time.sleep(1)
@@ -535,6 +571,11 @@ if __name__ == "__main__":
         im = cv2.imread(f"./zidane.jpg")
         im = cv2.resize(im, dsize=(640, 640), interpolation=cv2.INTER_CUBIC)
         encoded = base64.b64encode(cv2.imencode(".jpeg", im)[1].tobytes()).decode("utf-8")
+    elif pipeline_name == "llm":
+        encoded = (
+            "Explain the theory of relativity in simple terms that a curious "
+            "high-school student would understand."
+        )
     else:
         raise NotImplementedError(f"Workload encoding not defined for pipeline {pipeline_name}")
 
@@ -551,8 +592,12 @@ if __name__ == "__main__":
         def process_response(self, sent_data_id: str, response: json):
             pass
 
+    if IS_LLM:
+        exporter_args = [str(TTFT_SLO / 1000), str(TPOT_SLO / 1000)]
+    else:
+        exporter_args = [str(SLO / 1000)]
     exporter = subprocess.Popen(
-        ["python", f"pipelines/exporter_pipeline_{pipeline_name}.py", str(SLO / 1000)]
+        ["python", f"pipelines/exporter_pipeline_{pipeline_name}.py", *exporter_args]
     )
     time.sleep(FIRST_DECIDE_DELAY_MINUTES * 10)
     event = Event()
