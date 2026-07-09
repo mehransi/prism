@@ -70,7 +70,7 @@ with open(workload_file) as f:
 
 wl_divider = 1
 if workload_type == "twitter":
-    wl_divider = 2 / 3
+    wl_divider = 1
 elif workload_type == "azure":
     wl_divider = 8
 

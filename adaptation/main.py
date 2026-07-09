@@ -114,6 +114,9 @@ class PipelineAdapter:
                         if isinstance(node, bytes):
                             node = node.decode()
                         with self.dirty_lock:
+                            self.logger.info(
+                                f"datetime={str(datetime.now())}, Adding node {node} to dirty nodes."
+                            )
                             self.dirty_nodes.add(node)
                 except Exception:
                     time.sleep(1)
@@ -164,8 +167,8 @@ class PipelineAdapter:
         except Exception:
             instance.setdefault("interference_delta", 0.0)
             return
-
         old_delta = instance.get("interference_delta")
+        self.logger.info(f"datetime={str(datetime.now())}, new_delta: {new_delta}, old_delta: {old_delta}, threshold: {self.interference_delta_threshold}, instance: {instance['name']}")
         if (
             old_delta is not None
             and abs(new_delta - old_delta) < self.interference_delta_threshold

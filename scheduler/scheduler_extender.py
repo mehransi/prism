@@ -4,6 +4,7 @@ import json
 import os
 import redis
 import joblib
+import time
 from kubernetes import client, config, watch
 from kube_resources.pods import get_pod, update_pod
 import multiprocessing
@@ -31,8 +32,10 @@ DESCRIPTOR_LOCK_FILE = "/tmp/adaip_descriptors.lock"
 desc_lock = FileLock(DESCRIPTOR_LOCK_FILE)
 
 NODE_CHANGED_CHANNEL = "adaip-node-changed"
-REDIS_HOST = os.environ["REDIS_HOST"]
-REDIS_PORT = int(os.environ["REDIS_PORT"])
+REDIS_SERVICE_NAME = f"{project_name}-redis"
+REDIS_POD_NAME = REDIS_SERVICE_NAME
+REDIS_HOST = os.environ.get("REDIS_HOST")
+REDIS_PORT = int(os.environ.get("REDIS_PORT", 6379))
 
 INTERFERENCE_ANN = {
     "model": f"{project_name}.interference/model",
@@ -127,12 +130,87 @@ def remove_descriptor(pod_name: str, namespace: str):
         publish_node_changed(node)
 
 
+def deploy_or_get_redis():
+    try:
+        service = v1.read_namespaced_service(REDIS_SERVICE_NAME, NAMESPACE)
+        if service.spec.cluster_ip and service.spec.ports:
+            return service.spec.cluster_ip, service.spec.ports[0].port
+    except client.ApiException as e:
+        if e.status != 404:
+            raise
+
+    redis_labels = {"project": project_name, "component": "memory-db"}
+
+    try:
+        v1.read_namespaced_pod(REDIS_POD_NAME, NAMESPACE)
+    except client.ApiException as e:
+        if e.status != 404:
+            raise
+        v1.create_namespaced_pod(
+            namespace=NAMESPACE,
+            body=client.V1Pod(
+                metadata=client.V1ObjectMeta(
+                    name=REDIS_POD_NAME,
+                    labels=redis_labels,
+                ),
+                spec=client.V1PodSpec(
+                    containers=[
+                        client.V1Container(
+                            name=REDIS_POD_NAME,
+                            image="redis:8.2.1",
+                            ports=[client.V1ContainerPort(container_port=REDIS_PORT)],
+                            resources=client.V1ResourceRequirements(
+                                requests={"cpu": "1", "memory": "1G"},
+                                limits={"cpu": "1", "memory": "1G"},
+                            ),
+                        )
+                    ]
+                ),
+            ),
+        )
+
+    try:
+        service = v1.create_namespaced_service(
+            namespace=NAMESPACE,
+            body=client.V1Service(
+                metadata=client.V1ObjectMeta(name=REDIS_SERVICE_NAME),
+                spec=client.V1ServiceSpec(
+                    selector=redis_labels,
+                    ports=[
+                        client.V1ServicePort(
+                            port=REDIS_PORT,
+                            target_port=REDIS_PORT,
+                        )
+                    ],
+                ),
+            ),
+        )
+    except client.ApiException as e:
+        if e.status != 409:
+            raise
+        service = v1.read_namespaced_service(REDIS_SERVICE_NAME, NAMESPACE)
+
+    while True:
+        pod = v1.read_namespaced_pod(REDIS_POD_NAME, NAMESPACE)
+        statuses = pod.status.container_statuses or []
+        if pod.status.phase == "Running" and any(status.ready for status in statuses):
+            break
+        time.sleep(1)
+
+    service = v1.read_namespaced_service(REDIS_SERVICE_NAME, NAMESPACE)
+    return service.spec.cluster_ip, service.spec.ports[0].port
+
+
 def _get_redis():
     global _redis_client
     if _redis_client is not None:
         return _redis_client
-    
-    _redis_client = redis.Redis(REDIS_HOST, REDIS_PORT)
+
+    redis_host, redis_port = (REDIS_HOST, REDIS_PORT)
+    if not redis_host:
+        redis_host, redis_port = deploy_or_get_redis()
+
+    _redis_client = redis.Redis(redis_host, redis_port)
     return _redis_client
 
 
@@ -225,8 +303,8 @@ def feature_vector(target: Workload, cotenant: list[Workload], node: str) -> np.
     if GPU_SPEC.get(node) is None:
         GPU_SPEC[node] = {"mem_bw_gbps": 672, "sm": 100, "tflops": 44.1}  # TODO: Should be dynamically loaded from the node
 
-    m_time = min(w.q / GPU_SPEC[node]["mem_bw_gbps"], w.L)
-    m_i = m_time / w.L
+    m_time = min(target.q / GPU_SPEC[node]["mem_bw_gbps"], target.L)
+    m_i = m_time / target.L
     c_i = 1.0 - m_i
     cot = Workload("", 0, 0.0, 0, 0)
     for w in cotenant:

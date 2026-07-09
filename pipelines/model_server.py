@@ -164,6 +164,7 @@ class Server:
     @classmethod
     def gpu_model_owner(cls, gpu_model, conn, ipc_queue: mp.Queue):
         cls.after_gpu_active()
+        torch.set_num_threads(1)
         gpu_model.to(DEVICE_GPU)
         conn.send("ready")
         while True:
@@ -196,6 +197,7 @@ class Server:
             if msg == "activate":
                 t = time.perf_counter()
                 cls.after_gpu_active()
+                torch.set_num_threads(1)
 
                 print("memory requirement", gpu_memory)
                 os.environ["CUDA_MPS_PINNED_DEVICE_MEM_LIMIT"] = f"0={gpu_memory}MiB"  # torch.OutOfMemoryError:
@@ -217,8 +219,7 @@ class Server:
                 print("warmup", warmup_time)
                 conn.send([model_loading, warmup_time])
                 
-                torch.set_num_threads(1)
-                # Simulate doing inference
+                # Do inference
                 while True:
                     req = conn.recv()
                     if type(req) is str and req.startswith("deactivate"):

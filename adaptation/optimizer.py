@@ -10,6 +10,7 @@ import time
 
 GPU_SCALING_STEP = int(os.getenv("GPU_SCALING_STEP", 10))
 LATENCY_STEP = int(os.getenv("LATENCY_STEP", 5))
+LATENCY_MULTIPLIER = float(os.getenv("LATENCY_MULTIPLIER", 1.0))
 counter = count()
 # https://salad.com/pricing
 DEVICE_MEMORY = int(os.getenv("DEVICE_MEMORY", 20000))  # 0.001$/h per 1GB - Assumption: One specific GPU device type requested by developer
@@ -53,7 +54,7 @@ def get_latency(instance: dict, model_params: dict) -> float:
     else:
         lat = latency_cpu(instance["cpu"], instance["batch"], model_params)
 
-    return lat + 3  # Add 3ms for network overheads
+    return lat * LATENCY_MULTIPLIER + 3  # Add 3ms for network overheads
 
 
 def base_gpu_latency_seconds(instance: dict, model_params: dict) -> float:
