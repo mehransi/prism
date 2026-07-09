@@ -163,6 +163,7 @@ class Server:
     
     @classmethod
     def gpu_model_owner(cls, gpu_model, conn, ipc_queue: mp.Queue):
+        cls.after_gpu_active()
         gpu_model.to(DEVICE_GPU)
         conn.send("ready")
         while True:
