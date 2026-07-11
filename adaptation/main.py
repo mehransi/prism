@@ -18,6 +18,8 @@ from optimizer import (
     upscaler,
     downscaler,
     rightsizing,
+    get_latency,
+    get_queuing,
     fa2,
     get_throughput,
     get_cost,
@@ -80,6 +82,9 @@ class PipelineAdapter:
         self.dirty_nodes: set = set()
         self.dirty_lock = threading.Lock()
         self._start_node_event_subscriber()
+
+        self.tp_dict = {}  # Inferline only
+        self.ro_dict = {}  # Inferline only
 
         logging.basicConfig(level=logging.INFO, stream=sys.stderr)
         self.logger = logging.getLogger(__name__)
@@ -201,7 +206,7 @@ class PipelineAdapter:
     async def initialize(self, data: dict):
         """Bring up the initial set of replicas for every stage.
 
-        `data` is `{stage_idx: [instance_config, ...]}` where each
+        `data` is `{inferline_base_arrival: float, configs: {stage_idx: [instance_config, ...]}}` where each
         `instance_config` is a dict with at least cpu, gpu, batch, batch_timeout.
         """
         self.prometheus_session = ClientSession(base_url=os.environ["PROMETHEUS_ENDPOINT"])
@@ -210,11 +215,13 @@ class PipelineAdapter:
         self.current_state = {i: [] for i in range(self.num_stages)}
 
         tasks = []
-        for stage_key, configs in data.items():
+        for stage_key, configs in data["configs"].items():
             stage_idx = int(stage_key)
             for cfg in configs:
                 tasks.append(asyncio.create_task(self.create_pod(stage_idx, cfg)))
 
+            self.tp_dict[stage_idx] = int(1000 * configs[0]["batch"] / get_latency(configs[0], self.model_params_by_stage[stage_idx]))
+            self.ro_dict[stage_idx] = data["inferline_base_arrival"] / (len(configs) * self.tp_dict[stage_idx])
         await asyncio.gather(*tasks)
 
         async with self.state_lock:
@@ -301,7 +308,12 @@ class PipelineAdapter:
                 # Saturate every stage at its max gpu as last resort.
                 new_state = {
                     i: [
-                        {**ins, "cpu": 1, "gpu": self.model_params_by_stage[i]["max_gpu"], "batch": self.model_params_by_stage[i]["max_gpu_batch"]}
+                        {
+                            **ins, "cpu": 1, 
+                            "gpu": self.model_params_by_stage[i]["max_gpu"],
+                            "batch": self.model_params_by_stage[i]["max_gpu_batch"],
+                            "batch_timeout": get_queuing(rates[i], self.model_params_by_stage[i]["max_gpu_batch"])
+                        }
                          if current_tp[i] < rates[i] + 2 * (rates[i] ** 0.5) + queue_sizes[i]
                          else {**ins}
                         for ins in self.current_state[i]
@@ -361,19 +373,22 @@ class PipelineAdapter:
             if tp_after >= rates[s] + 2 * (rates[s] ** 0.5):
                 return s
         return None
+    
 
-    async def adapt_fa2_cpu(self):
-        """from-scratch fa2 with no GPU."""
-        await self._adapt_from_scratch_fa2(use_gpu=False)
-
-    async def adapt_fa2_gpu(self):
-        """from-scratch fa2 with base_gpu per stage and 1 cpu."""
-        await self._adapt_from_scratch_fa2(use_gpu=True)
-
-    async def _adapt_from_scratch_fa2(self, use_gpu: bool):
+    async def adapt_fa2(self):
         start_time = time.perf_counter()
-        rate = await self.get_current_rps()
-        rates = [rate] * self.num_stages
+
+        rates = await asyncio.gather(*(self.get_current_rps(i) for i in range(self.num_stages)))
+        for i in range(1, self.num_stages):
+            rates[i] = max(rates[i], rates[i - 1])
+        current_tp = [
+            sum(
+                get_throughput(x, self.model_params_by_stage[s])
+                for x in self.current_state[s]
+            ) for s in range(self.num_stages)
+        ]
+        queue_sizes = await asyncio.gather(*(self.get_stage_queue_size(i) for i in range(self.num_stages)))
+
         pods = get_pods(self.k8s_namespace)["pods"]
         pods = [
             p
@@ -381,38 +396,85 @@ class PipelineAdapter:
             if p["phase"] == "Running" and p["terminating"] is False
             and any(p["name"].startswith(self.stage_names[i]) for i in range(self.num_stages))
         ]
-
-        if use_gpu:
-            gpus = [self.model_params_by_stage[i]["base_gpu"] for i in range(self.num_stages)]
-            cpus = [1] * self.num_stages
-        else:
-            gpus = [0] * self.num_stages
-            cpus = [self.model_params_by_stage[i]["base_cpu"] for i in range(self.num_stages)]
-            for i in range(self.num_stages):
-                if self.current_state.get(i):
-                    cur = max(x["cpu"] for x in self.current_state[i])
-                    cpus[i] = max(cpus[i], cur)
-
-        new_config = fa2(
-            rates, self.model_params_by_stage,
-            {"SLO": self.pipeline_slo}, gpus, cpus,
+        
+        self.logger.info(
+            f"datetime={str(datetime.now())}, starting adapt_fa2. "
+            f"current_state: {json.dumps(self.current_state)}"
         )
         self.logger.info(
-            f"datetime={str(datetime.now())}, fa2_{'gpu' if use_gpu else 'cpu'} new_config="
-            f"{json.dumps(new_config)}"
-        )
-        if new_config is None:
-            return
-        await self._reconcile_from_scratch(new_config, pods, rate)
-        self.logger.info(
-            f"datetime={str(datetime.now())}, adaptation took: {time.perf_counter() - start_time:.3f}"
+            f"datetime={str(datetime.now())}, {rates=}, q_by_stage={queue_sizes}, "
+            f"{current_tp=}, stabilization_counter: {self.vertical_stabilization_counter}"
         )
 
-    async def adapt_rs(self):
-        """from-scratch rightsizing: jointly pick best (cpu, gpu, batch, replicas) per stage."""
+        # Stabilization: only scale down after N consecutive low-load decisions.
+        if self._is_over_provisioned(rates, queue_sizes):
+            if self.vertical_stabilization_counter < self.vertical_stabilization:
+                self.vertical_stabilization_counter += 1
+                return
+        self.vertical_stabilization_counter = 0
+
+        new_state = fa2(
+            rates, self.model_params_by_stage, {"SLO": self.pipeline_slo},
+            [self.current_state[i][0]["gpu"] for i in range(self.num_stages)], 
+            [self.current_state[i][0]["cpu"] for i in range(self.num_stages)]
+        )
+        tasks = []
+        extra_pods = {}
+        loop = asyncio.get_event_loop()
+        for i in range(len(new_state)):
+            extra_pods[i] = []
+            self.logger.info(f"datetime={str(datetime.now())}, Prev state {i}={json.dumps(self.current_state[i])} | New state {i}={json.dumps(new_state[i])}")
+          
+            
+            if len(new_state[i]) > len(self.current_state[i]):
+                for _ in range(len(new_state[i]) - len(self.current_state[i])):
+                    conf = new_state[i][0]
+                    conf["name"] = None
+                    tasks.append(
+                        asyncio.create_task(self.create_pod(i, conf))
+                    )
+            else:
+                extra_pods[i] = self.current_state[i][:len(self.current_state[i]) - len(new_state[i])]
+                extra_pods[i] = [ep["name"] for ep in extra_pods[i]]
+        
+        updating_instances = {}
+        for i in range(len(new_state)):
+            updating_instances[i] = [
+                {**x, "batch": new_state[i][0]["batch"], "batch_timeout": new_state[i][0]["batch_timeout"]} 
+                for x in self.current_state[i] if x["name"] not in extra_pods[i]
+            ]
+
+        await asyncio.gather(*tasks)
+
+        await self.apply_changes(updating_instances, pods)
+        
+        for i in range(len(new_state)):
+            async with self.state_lock:
+                for ep in extra_pods[i]:
+                    delete_pod(ep, namespace=self.k8s_namespace)
+                self.current_state[i] = [x for x in self.current_state[i] if x["name"] not in extra_pods[i]]
+                self.redis.set(self.redis_key, json.dumps(self.current_state))
+                self.logger.info(f"datetime={str(datetime.now())}, pods_to_delete_stage{i}={extra_pods[i]}")
+        
+        self.logger.info(f"datetime={str(datetime.now())}, reconfiguration_took {time.perf_counter() - start_time:.3f}\n")
+    
+
+    async def adapt_il(self):
         start_time = time.perf_counter()
-        rate = await self.get_current_rps()
-        rates = [rate] * self.num_stages
+
+        await self.refresh_interference()
+
+        rates = await asyncio.gather(*(self.get_current_rps(i) for i in range(self.num_stages)))
+        for i in range(1, self.num_stages):
+            rates[i] = max(rates[i], rates[i - 1])
+        current_tp = [
+            sum(
+                get_throughput(x, self.model_params_by_stage[s])
+                for x in self.current_state[s]
+            ) for s in range(self.num_stages)
+        ]
+        queue_sizes = await asyncio.gather(*(self.get_stage_queue_size(i) for i in range(self.num_stages)))
+
         pods = get_pods(self.k8s_namespace)["pods"]
         pods = [
             p
@@ -420,65 +482,66 @@ class PipelineAdapter:
             if p["phase"] == "Running" and p["terminating"] is False
             and any(p["name"].startswith(self.stage_names[i]) for i in range(self.num_stages))
         ]
-
-        new_config = rightsizing(
-            rates, self.model_params_by_stage, {"SLO": self.pipeline_slo}
+        
+        self.logger.info(
+            f"datetime={str(datetime.now())}, starting adapt. "
+            f"current_state: {json.dumps(self.current_state)}"
         )
         self.logger.info(
-            f"datetime={str(datetime.now())}, rightsizing new_config={json.dumps(new_config)}"
+            f"datetime={str(datetime.now())}, {rates=}, q_by_stage={queue_sizes}, "
+            f"{current_tp=}, stabilization_counter: {self.vertical_stabilization_counter}"
         )
-        if new_config is None:
-            return
-        await self._reconcile_from_scratch(new_config, pods, rate)
+
+        new_state = None       
+        replicas = []
+        extra_pods = {}
+        for i in range(len(self.current_state)):
+            extra_pods[i] = []
+            stage_replicas_count = max(1, math.ceil(rates[i] / (self.tp_dict[i] * self.ro_dict[i])))
+            if stage_replicas_count < len(self.current_state[i]):
+                stage_replicas_count = max(1, math.ceil(rates[i] / (self.tp_dict[i] * min(self.ro_dict.values()))))
+                if stage_replicas_count > len(self.current_state[i]):
+                    stage_replicas_count = len(self.current_state[i])
+            replicas.append(stage_replicas_count)
+            
+        is_scaling_in = False
+        for i in range(len(self.current_state)):
+            if len(self.current_state[i]) > replicas[i]:
+                is_scaling_in = True
+                break
         self.logger.info(
-            f"datetime={str(datetime.now())}, adaptation took: {time.perf_counter() - start_time:.3f}"
+            f"datetime={str(datetime.now())}, {rates[0]=}, stabilization_counter={self.vertical_stabilization_counter}, {is_scaling_in=}, Replicas={json.dumps(replicas)}"
         )
-
-    async def _reconcile_from_scratch(self, new_config: dict, pods: list, rate: int):
-        """Reconcile current state with a from-scratch config returned by
-        rightsizing/fa2 (instances do NOT carry names yet)."""
-        from optimizer_pipeline import get_queuing
-
-        desired_state = {}
-        for s in range(self.num_stages):
-            cur = list(self.current_state.get(s, []))
-            new_list = [{**x} for x in new_config[s]]
-            for ins in new_list:
-                ins["batch_timeout"] = get_queuing(rate, ins["batch"])
-
-            for i, new_ins in enumerate(new_list):
-                if i < len(cur):
-                    new_ins["name"] = cur[i]["name"]
-            desired_state[s] = new_list
-
-        create_tasks = []
-        delete_pod_names = {s: [] for s in range(self.num_stages)}
-
-        for s in range(self.num_stages):
-            cur = self.current_state.get(s, [])
-            new = desired_state[s]
-            if len(new) > len(cur):
-                for new_ins in new[len(cur):]:
-                    create_tasks.append(asyncio.create_task(self.create_pod(s, new_ins)))
-            elif len(new) < len(cur):
-                for old_ins in cur[len(new):]:
-                    delete_pod_names[s].append(old_ins["name"])
-
-        survivors = {
-            s: desired_state[s][: len(self.current_state.get(s, []))]
-            for s in range(self.num_stages)
-        }
-        await self.apply_changes(survivors, pods)
-        await asyncio.gather(*create_tasks)
-
-        for s, names in delete_pod_names.items():
-            for name in names:
-                delete_pod(name, namespace=self.k8s_namespace)
-                async with self.state_lock:
-                    self.current_state[s] = [
-                        x for x in self.current_state[s] if x["name"] != name
-                    ]
-                    self.redis.set(self.redis_key, json.dumps(self.current_state))
+        if is_scaling_in:
+            if self.vertical_stabilization_counter < self.vertical_stabilization:
+                self.vertical_stabilization_counter += 1
+                return
+        
+        new_state = {}
+        self.vertical_stabilization_counter = 0
+        tasks = []
+        loop = asyncio.get_event_loop()
+        for i in range(len(replicas)):
+            if replicas[i] > len(self.current_state[i]):
+                for _ in range(replicas[i] - len(self.current_state[i])):
+                    tasks.append(
+                        asyncio.create_task(self.create_pod(i, {**self.current_state[i][0], "name": None}))
+                    )
+            else:
+                extra_pods[i] = self.current_state[i][:len(self.current_state[i]) - replicas[i]]
+                extra_pods[i] = [ep["name"] for ep in extra_pods[i]]
+                
+        await asyncio.gather(*tasks)
+        for i in range(len(replicas)):
+            async with self.state_lock:
+                for ep in extra_pods[i]:
+                    delete_pod(ep, namespace=self.k8s_namespace)
+                self.current_state[i] = [x for x in self.current_state[i] if x["name"] not in extra_pods[i]]
+                self.redis.set(self.redis_key, json.dumps(self.current_state))
+                self.logger.info(f"datetime={str(datetime.now())}, deleted_replica={json.dumps(extra_pods[i])}")
+                
+        self.logger.info(f"datetime={str(datetime.now())}, reconfiguration_took {time.perf_counter() - start_time:.3f}\n")
+        
 
     async def get_current_rps(self, stage_idx: int) -> int:
         t = time.perf_counter()
@@ -541,6 +604,7 @@ class PipelineAdapter:
                     (x for x in pods if x["name"] == instance.get("name")), None
                 )
                 if corresponding_instance is None or corresponding_pod is None:
+                    self.logger.info(f"datetime={str(datetime.now())}, corresponding_instance or corresponding_pod is None. {corresponding_instance=}, {corresponding_pod=}, {instance=}")
                     continue
                 tasks.append(
                     asyncio.create_task(
@@ -837,16 +901,12 @@ async def decide(request):
     return web.json_response(await adapter.adapt())
 
 
-async def decide_fa2_cpu(request):
-    return web.json_response(await adapter.adapt_fa2_cpu())
+async def decide_fa2(request):
+    return web.json_response(await adapter.adapt_fa2())
 
 
-async def decide_fa2_gpu(request):
-    return web.json_response(await adapter.adapt_fa2_gpu())
-
-
-async def decide_rs(request):
-    return web.json_response(await adapter.adapt_rs())
+async def decide_il(request):
+    return web.json_response(await adapter.adapt_il())
 
 
 app = web.Application()
@@ -855,9 +915,8 @@ app.add_routes(
         web.post("/initialize", initialize),
         web.get("/metrics", export_cost),
         web.post("/decide", decide),
-        web.post("/decide-fa2-cpu", decide_fa2_cpu),
-        web.post("/decide-fa2-gpu", decide_fa2_gpu),
-        web.post("/decide-rs", decide_rs),
+        web.post("/decide-fa2", decide_fa2),
+        web.post("/decide-il", decide_il),
     ]
 )
 if __name__ == "__main__":

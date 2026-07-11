@@ -161,9 +161,8 @@ def find_config_for_stage(rate, queue_size, stage, instances, model_params_by_st
             elif action == "ig":
                 curr_gpu = instance["gpu"]
                 curr_cpu = instance["cpu"]
-                requested_gpu_mem = model_params["gpu_mem_constant"] + instance["batch"] * model_params["gpu_mem_per_batch"]
-                requested_gpu_mem = math.ceil(1.1 * requested_gpu_mem / 1000) * 1000
-                memory_percentage = math.ceil((100 * requested_gpu_mem / DEVICE_MEMORY) / 5) * 5
+                requested_gpu_mem = calculate_gpu_memory(instance["batch"], model_params)
+                memory_percentage = math.ceil((100 * requested_gpu_mem / DEVICE_MEMORY) / GPU_SCALING_STEP) * GPU_SCALING_STEP
                 instance["gpu"] = max(instance["gpu"] + GPU_SCALING_STEP, model_params["base_gpu"], memory_percentage)
                 instance["cpu"] = 1
                 if not check_feasible(rate, instance, model_params, latency_budget):
@@ -179,6 +178,8 @@ def find_config_for_stage(rate, queue_size, stage, instances, model_params_by_st
             break
         
     if sum([ins[0] for ins in h]) >= queue_size + rate + 2 * (rate ** 0.5):
+        for ins in h:
+            ins[2]["batch_timeout"] = get_queuing(rate, ins[2]["batch"])
         cache_map[(stage, latency_budget)] = h[:]
         return cache_map[(stage, latency_budget)]
     return None
@@ -396,13 +397,17 @@ def fa2(rates: List[int], model_params_by_stage: Dict[int, dict], pipeline_param
         best_conf = None
 
         for batch in range(1, model_params["max_gpu_batch"] + 1):
-            candidate = {"gpu": gpus[stage], "cpu": 1 if gpus[stage] > 0 else cpus[stage], "batch": batch}
+            candidate = {"gpu": gpus[stage], "cpu": 1 if gpus[stage] > 0 else cpus[stage], "batch": batch, "batch_timeout": get_queuing(rate, batch)}
+            gpu_memory = calculate_gpu_memory(batch, model_params)
+            memory_percentage = math.ceil((100 * gpu_memory / DEVICE_MEMORY) / GPU_SCALING_STEP) * GPU_SCALING_STEP
+            if model_params["base_gpu"] < memory_percentage:
+                break
             if not check_feasible(rate, candidate, model_params, latency_budget):
                 continue
             tp = get_throughput(candidate, model_params)
             if tp == 0:
                 continue
-            replicas = math.ceil(rate / tp)
+            replicas = math.ceil((rate + 2 * (rate ** 0.5)) / tp)
             cost = replicas * ((gpus[stage] * 0.01) * COST_G + COST_C * cpus[stage] + model_params["RAM"])
             if cost < best_cost:
                 best_cost = cost
@@ -441,7 +446,6 @@ def fa2(rates: List[int], model_params_by_stage: Dict[int, dict], pipeline_param
         if dp[current_stage][j][0] < dp[current_stage][best_latency_budget][0]:
             best_latency_budget = j
     for s in range(num_stages - 1, -1, -1):
-        print("here", s, best_latency_budget)
         new_instances_by_stage[s] = dp[s][best_latency_budget][1]
         best_latency_budget = dp[s][best_latency_budget][2]
 

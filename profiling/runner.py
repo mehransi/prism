@@ -167,7 +167,8 @@ if __name__ == "__main__":
     
     im = cv2.imread("zidane.jpg")
     if model_name == "classifier":
-        im = cv2.resize(im, dsize=(256, 256), interpolation=cv2.INTER_CUBIC)
+        # Preprocessing time is affected (minorly) by the image size
+        im = cv2.resize(im, dsize=(486, 462), interpolation=cv2.INTER_CUBIC)
     if model_name == "detector":
         im = cv2.resize(im, dsize=(640, 640), interpolation=cv2.INTER_CUBIC)
     encoded = base64.b64encode(cv2.imencode(".jpeg", im)[1].tobytes()).decode("utf-8")
@@ -179,6 +180,8 @@ if __name__ == "__main__":
     for cpu in [1, 2, 3, 4]:
         for batch in [1, 2, 3, 4]:
             repeat = 128 * batch
+            if batch == 1:
+                repeat += 32
             start = time.perf_counter()
             response = promote(model_endpoint, 0, cpu, batch)
             print(response.text, round(time.perf_counter() - start, 3))

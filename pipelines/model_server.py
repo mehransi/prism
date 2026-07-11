@@ -10,6 +10,7 @@ import json
 
 torch.set_num_interop_threads(1)
 
+stop_event = asyncio.Event()
 
 DEVICE_CPU = "cpu"
 DEVICE_GPU = "cuda:0"
@@ -63,7 +64,8 @@ class Server:
         
     
     async def main_loop(self):
-        while True:
+        global stop_event
+        while not stop_event.is_set():
             await asyncio.sleep(0.002)
             request = await self.fetch_request()
             if request:
@@ -343,6 +345,13 @@ class Server:
 
 
 def add_base_routes(app: web.Application, server: Server):
+    async def on_shutdown(app):
+        global stop_event
+        print("Received shutdown signal, stopping main loop...")
+        stop_event.set()
+    app.on_shutdown.append(on_shutdown)
+
+
     async def initialize(request):
         if server.model is None:
             response = await server.initialize(request)

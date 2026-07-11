@@ -30,10 +30,16 @@ from utils import wait_till_pod_is_ready
 
 project_name = "adaip"
 
+DEVICE_MEMORY = int(os.getenv("DEVICE_MEMORY", 20000))  # 0.001$/h per 1GB - Assumption: One specific GPU device type requested by developer
+COST_C = float(os.getenv("COST_C", 8))  # 0.008$/h per physical
+COST_G = float(os.getenv("COST_G", 260))  # 0.26$/h per device (RTX 4070 Ti Super)
+
+GPU_SCALING_STEP = int(os.getenv("GPU_SCALING_STEP", 10))
+
 pipeline_name = sys.argv[1]
 adapter_type = sys.argv[2]
-assert adapter_type in [project_name, "fa2-cpu", "fa2-gpu", "rs"], (
-    f"Adapter type must be one of {{{project_name}, fa2-cpu, fa2-gpu, rs}}"
+assert adapter_type in [project_name, "fa2", "il"], (
+    f"Adapter type must be one of {{{project_name}, fa2, il}}"
 )
 workload_type = sys.argv[3]
 assert workload_type in ["azure", "twitter", "manual"]
@@ -41,7 +47,7 @@ assert workload_type in ["azure", "twitter", "manual"]
 repetition = sys.argv[4]
 
 POD_SCHEDULER_NAME = "default-scheduler"
-if adapter_type in ["fa2-gpu", project_name, "rs"]:
+if adapter_type in ["fa2", project_name, "il"]:
     POD_SCHEDULER_NAME = "my-gpu-scheduler"
 
 with open(f"experiment_params/{pipeline_name}.json") as f:
@@ -111,45 +117,124 @@ def latency_gpu(g, b, mp):
     return lbb / sug
 
 
+LATENCY_MULTIPLIER = 1.05
+
 def stage_latency(instance, mp):
     if instance["gpu"] > 0:
         lat =  latency_gpu(instance["gpu"], instance["batch"], mp)
     else:
         lat = latency_cpu(instance["cpu"], instance["batch"], mp)
-    return lat + 3 # Consider 3ms for queue and network overhead
+    return lat * LATENCY_MULTIPLIER + 3 # Consider 3ms for queue and network overhead
 
 
 def stage_throughput(instance, mp):
     return int(1000 * instance["batch"] / stage_latency(instance, mp))
 
 
+def get_queuing(batch, rate):
+    from scipy.stats import gamma
+    if batch == 1:
+        return 0
+    return math.ceil(1000 * gamma.ppf(0.99, a=batch-1, scale=1/rate))
+
+
 initial_replicas = [1] * num_stages
 initial_batches = [1] * num_stages
 initial_cpus = [pipeline_config["stages"][i]["model_params"]["base_cpu"] for i in range(num_stages)]
 initial_gpus = [0] * num_stages
+inferline_base_arrival = max(workload[:30])
 
-if adapter_type == "fa2-cpu":
-    for i in range(num_stages):
-        mp = pipeline_config["stages"][i]["model_params"]
-        ins = {"cpu": mp["base_cpu"], "gpu": 0, "batch": 1}
-        tp = stage_throughput(ins, mp)
-        initial_replicas[i] = max(1, math.ceil(max(workload[:30]) / max(1, tp)))
-elif adapter_type == "fa2-gpu":
+if adapter_type == "fa2":
     for i in range(num_stages):
         mp = pipeline_config["stages"][i]["model_params"]
         initial_gpus[i] = mp["base_gpu"]
         ins = {"cpu": 1, "gpu": mp["base_gpu"], "batch": 1}
         tp = stage_throughput(ins, mp)
-        initial_replicas[i] = max(1, math.ceil(max(workload[:30]) / max(1, tp)))
-        if workload_type == "twitter":
-            initial_batches[i] = 4
-elif adapter_type == "rs":
+        initial_replicas[i] = max(1, math.ceil(inferline_base_arrival / tp))
+elif adapter_type == "il":
+    initial_cpus = [1] * num_stages
+    initial_batches = [1] * num_stages
+    initial_gpus = [pipeline_config["stages"][stage]["model_params"]["max_gpu"] for stage in range(num_stages)]
     for i in range(num_stages):
-        mp = pipeline_config["stages"][i]["model_params"]
-        ins = {"cpu": mp["max_cpu"], "gpu": 0, "batch": 1}
-        tp = stage_throughput(ins, mp)
-        initial_cpus[i] = mp["max_cpu"]
-        initial_replicas[i] = max(1, math.ceil(max(workload) / max(1, tp)))
+        tp = 1000 // stage_latency({"cpu": initial_cpus[i], "gpu": initial_gpus[i], "batch": 1}, pipeline_config["stages"][i]["model_params"])
+        initial_replicas[i] = math.ceil(inferline_base_arrival / tp)
+    
+    def get_cost(replicas, gpus, cpus):
+        cost = 0
+        for i in range(num_stages):
+            cost += replicas[i] * ((gpus[i] * 0.01) * COST_G + cpus[i] * COST_C + pipeline_config["stages"][i]["model_params"]["RAM"])
+        return cost
+    
+    def check_feasiblity(batch_list, gpu_list, cpu_list, replica_list):
+        e2e = 0
+        for stage in range(num_stages):
+            if gpu_list[stage] > 0:
+                max_batch = pipeline_config["stages"][stage]["model_params"]["max_gpu_batch"]
+            else:
+                max_batch = pipeline_config["stages"][stage]["model_params"]["max_cpu_batch"]
+            if batch_list[stage] > max_batch:
+                return False
+            l = stage_latency({"cpu": cpu_list[stage], "gpu": gpu_list[stage], "batch": batch_list[stage]}, pipeline_config["stages"][stage]["model_params"])
+            tp = replica_list[stage] * int(1000 * batch_list[stage] / l)
+            print("hhhhhhhhhhhhhhhh", tp, inferline_base_arrival, replica_list, batch_list, l)
+            if tp < inferline_base_arrival:
+                return False
+            e2e += l + get_queuing(batch_list[stage], inferline_base_arrival)
+        if e2e > SLO:
+            return False
+        return True
+    
+    
+    actions = ["IB", "RR", "DH"]
+    while True:
+        best = None
+        for stage in range(num_stages):
+            for action in actions:
+                if action == "IB":
+                    batches_clone = initial_batches[:]
+                    batches_clone[stage] += 1
+                    if initial_gpus[stage] > 0:
+                        max_batch = pipeline_config["stages"][stage]["model_params"]["max_gpu_batch"]
+                    else:
+                        max_batch = pipeline_config["stages"][stage]["model_params"]["max_cpu_batch"]
+                    if batches_clone[stage] > max_batch:
+                        continue
+                    if check_feasiblity(batches_clone, initial_gpus, initial_cpus, initial_replicas):
+                        if best is None:
+                            best = {"batch": batches_clone, "gpu": initial_gpus, "cpu": initial_cpus, "replica": initial_replicas}
+                elif action == "RR":
+                    replicas_clone = initial_replicas[:]
+                    replicas_clone[stage] -= 1
+                    if replicas_clone[stage] < 1:
+                        continue
+                    if check_feasiblity(initial_batches, initial_gpus, initial_cpus, replicas_clone):
+                        if best is None:
+                            best = {"batch": initial_batches, "gpu": initial_gpus, "cpu": initial_cpus, "replica": replicas_clone}
+                        elif get_cost(replicas_clone, initial_gpus, initial_cpus) < get_cost(best["replica"], best["gpu"], best["cpu"]):
+                            best = {"batch": initial_batches, "gpu": initial_gpus, "cpu": initial_cpus, "replica": replicas_clone}
+                elif action == "DH":
+                    gpu_clone = initial_gpus[:]
+                    cpu_clone = initial_cpus[:]
+                    if gpu_clone[stage] > GPU_SCALING_STEP:
+                        gpu_clone[stage] -= GPU_SCALING_STEP
+                    elif gpu_clone[stage] == pipeline_config["stages"][stage]["model_params"]["base_gpu"]:
+                        gpu_clone[stage] = 0
+                        cpu_clone[stage] = pipeline_config["stages"][stage]["model_params"]["max_cpu"]
+                    else:
+                        cpu_clone[stage] -= 1
+                        if cpu_clone[stage] < 1:
+                            continue
+                    if check_feasiblity(initial_batches, gpu_clone, cpu_clone, initial_replicas):
+                        if best is None:
+                            best = {"batch": initial_batches, "gpu": gpu_clone, "cpu": cpu_clone, "replica": initial_replicas}
+                        elif get_cost(initial_replicas, gpu_clone, cpu_clone) < get_cost(best["replica"], best["gpu"], best["cpu"]):
+                            best = {"batch": initial_batches, "gpu": gpu_clone, "cpu": cpu_clone, "replica": initial_replicas}
+        if best is None:
+            break
+        initial_batches = best["batch"]
+        initial_gpus = best["gpu"]
+        initial_cpus = best["cpu"]
+        initial_replicas = best["replica"]
 elif adapter_type == project_name:
     if workload_type == "twitter":
         for i in range(num_stages):
@@ -182,6 +267,7 @@ print(f"{initial_cpus=}")
 print(f"{initial_gpus=}")
 print(f"{initial_batches=}")
 print(f"{initial_replicas=}")
+print(f"inferline_base_arrival={inferline_base_arrival}")
 print(f"max workload={max(workload)}")
 
 
@@ -315,6 +401,12 @@ def deploy_adapter(next_target_endpoints, prometheus_endpoint, queue_endpoints, 
                     "SCHEDULER_PORT": "9999",
                     "K8S_NAMESPACE": namespace,
                     "LATENCY_SLO": SLO,
+                    "LATENCY_MULTIPLIER": LATENCY_MULTIPLIER,
+                    "DEVICE_MEMORY": DEVICE_MEMORY,
+                    "COST_C": COST_C,
+                    "COST_G": COST_G,
+                    "GPU_SCALING_STEP": GPU_SCALING_STEP,
+
                     "MODEL_PARAMS_BY_STAGE": json.dumps(
                         {i: pipeline_config["stages"][i]["model_params"] for i in range(num_stages)}
                     ),
@@ -358,13 +450,13 @@ def initialize_adapter(adapter_ip):
                 "cpu": initial_cpus[i],
                 "gpu": initial_gpus[i],
                 "batch": initial_batches[i],
-                "batch_timeout": 0,
+                "batch_timeout": get_queuing(initial_batches[i], inferline_base_arrival)
             }
             for _ in range(initial_replicas[i])
         ]
     requests.post(
         f"http://{adapter_ip}:{ADAPTER_PORT}/initialize",
-        data=json.dumps(initial_per_stage),
+        data=json.dumps({"inferline_base_arrival": inferline_base_arrival, "configs": initial_per_stage}),
         headers={"Content-type": "application/json", "Accept": "application/json"},
     )
 

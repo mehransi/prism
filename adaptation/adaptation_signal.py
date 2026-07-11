@@ -25,7 +25,7 @@ def signal():
 
 if __name__ == "__main__":
    
-    redis_key = f"vcg-pipeline-{os.environ['PIPELINE_NAME']}"
+    redis_key = f"adaip-pipeline-{os.environ['PIPELINE_NAME']}"
 
     state = json.loads(
         redis.Redis(os.environ["REDIS_HOST"], os.environ["REDIS_PORT"]).get(redis_key) or "{}"

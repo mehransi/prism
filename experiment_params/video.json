@@ -15,7 +15,7 @@
                 "base_cpu": 1,
                 "RAM": 4,
                 "max_gpu_batch": 16,
-                "max_cpu_batch": 8,
+                "max_cpu_batch": 4,
                 "gpu_mem_constant": 311,
                 "gpu_mem_per_batch": 63,
                 "cpu_latency_map": {
@@ -58,7 +58,7 @@
                 "base_cpu": 1,
                 "RAM": 2,
                 "max_gpu_batch": 16,
-                "max_cpu_batch": 8,
+                "max_cpu_batch": 4,
                 "gpu_mem_constant": 340,
                 "gpu_mem_per_batch": 13,
                 "cpu_latency_map": {

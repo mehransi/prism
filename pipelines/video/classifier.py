@@ -20,9 +20,11 @@ class Classifier(Server):
         if variant == "resnet34":
             w = ResNet34_Weights.IMAGENET1K_V1
             model = resnet34(weights=w)
+            print("Loading resnet34")
         else:
             w = ResNet50_Weights.IMAGENET1K_V2
             model = resnet50(weights=w)
+            print("Loading resnet50")
         model.eval()
         cls.transformer = w.transforms()
         cls.categories = w.meta["categories"]
