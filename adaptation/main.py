@@ -350,7 +350,7 @@ class PipelineAdapter:
                 get_throughput(x, self.model_params_by_stage[s])
                 for x in self.current_state[s]
             )
-            if stage_tp <= rates[s] + 2 * (rates[s] ** 0.5) + queue_sizes[s]:
+            if stage_tp <= rates[s] + 2 * (rates[s] ** 0.5):
                 res = False
                 break
         return res
@@ -428,8 +428,7 @@ class PipelineAdapter:
             
             if len(new_state[i]) > len(self.current_state[i]):
                 for _ in range(len(new_state[i]) - len(self.current_state[i])):
-                    conf = new_state[i][0]
-                    conf["name"] = None
+                    conf = {**new_state[i][0], "name": None}
                     tasks.append(
                         asyncio.create_task(self.create_pod(i, conf))
                     )

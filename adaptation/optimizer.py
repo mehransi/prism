@@ -272,7 +272,7 @@ def scale_down_action(rate, queue_size, stage, instances, model_params_by_stage,
     
     selected_instance["batch_timeout"] = get_queuing(rate, selected_instance["batch"])
     instances[selected_index] = (get_throughput(selected_instance, model_params), instances[selected_index][1], selected_instance)
-    if sum([ins[0] for ins in instances]) >= queue_size + rate + 2 * (rate ** .5):
+    if sum([ins[0] for ins in instances]) >= rate + 2 * (rate ** .5):
         return instances[:]
     else:
         for i in range(len(instances)):
@@ -291,7 +291,7 @@ def scale_down_action(rate, queue_size, stage, instances, model_params_by_stage,
             instance["batch"] -= 1
             instance["batch_timeout"] = get_queuing(rate, instance["batch"])
             instances[i] = (get_throughput(instance, model_params), instances[i][1], instance)
-    if sum([ins[0] for ins in instances]) >= queue_size + rate + 2 * (rate ** .5):
+    if sum([ins[0] for ins in instances]) >=  rate + 2 * (rate ** .5):
         return instances[:]
     return None
 
