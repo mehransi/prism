@@ -1,0 +1,50 @@
+{
+    "SLO": 300,
+    "vertical_stabilization": 5,
+    "stages": [
+        {
+            "stage_name": "prefillqwen",
+            "port": 8000,
+            "model_params": {
+                "model": "qwen2.5-1.5B-Instruct-prefill",
+                "seq_len": 128,
+                "output_len": 0,
+                "base_gpu": 10,
+                "max_gpu": 50,
+                "max_cpu": 4,
+                "base_cpu": 1,
+                "disable_cpu": "true",
+                "RAM": 16,
+                "max_gpu_batch": 8,
+                "max_cpu_batch": 4,
+                "gpu_mem_constant": 3285,
+                "gpu_mem_per_batch": 154,
+                "cpu_latency_map": {
+                    "(1, 1)": 2779,
+                    "(2, 1)": 1455,
+                    "(2, 2)": 3329,
+                    "(3, 1)": 1008,
+                    "(3, 2)": 2731,
+                    "(3, 3)": 3775,
+                    "(4, 1)": 779,
+                    "(4, 2)": 1575,
+                    "(4, 3)": 3318,
+                    "(4, 4)": 4569
+                },
+                "alpha_gpu": 54.0,
+                "beta_gpu": 11.0,
+                "ppg": 0.9480812641083521
+            },
+            "container_config": {},
+            "pod_labels": {
+                "pipeline": "prefill_only_qwen",
+                "component": "model-server",
+                "stage": "prefill-only-qwen",
+                "project": "adaip"
+            },
+            "pod_volumes": [
+                {"name": "mps-pipe", "host_path": {"path": "/tmp/nvidia-mps"}}
+            ]
+        }
+    ]
+}

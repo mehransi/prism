@@ -22,7 +22,7 @@ config.load_kube_config()
 v1 = client.CoreV1Api()
 w = watch.Watch()
 
-NAMESPACE = "mehran"
+NAMESPACE = "default"  # Redis pod namespace
 directory = os.path.dirname(__file__)
 STATE_FILE = f"{directory}/cluster_resources.json"
 pod_requests = {}
@@ -34,8 +34,13 @@ desc_lock = FileLock(DESCRIPTOR_LOCK_FILE)
 NODE_CHANGED_CHANNEL = "adaip-node-changed"
 REDIS_SERVICE_NAME = f"{project_name}-redis"
 REDIS_POD_NAME = REDIS_SERVICE_NAME
-REDIS_HOST = os.environ.get("REDIS_HOST")
+REDIS_NAMESPACE = "default"
 REDIS_PORT = int(os.environ.get("REDIS_PORT", 6379))
+
+NOTIFY_DEFAULT = False if os.environ.get("NOTIFY_DEFAULT") == "0" else True
+print("NOTIFY_DEFAULT", NOTIFY_DEFAULT)
+
+time.sleep(2)
 
 INTERFERENCE_ANN = {
     "model": f"{project_name}.interference/model",
@@ -53,6 +58,8 @@ FLOPS_PER_TFLOP = 1e12
 _RF = None
 _COEFFS = None
 _redis_client = None
+_redis_host = None
+_redis_port = None
 
 
 def _pod_key(pod_name: str, namespace: str) -> str:
@@ -109,14 +116,18 @@ def _upsert_descriptor(desc: dict):
     return node
 
 
-def register_descriptor(desc: dict, *, notify: bool = True):
+def register_descriptor(desc: dict, *, notify: bool = NOTIFY_DEFAULT):
     """Store/refresh a pod's interference descriptor; optionally notify adapters."""
+    if not notify:
+        return
     node = _upsert_descriptor(desc)
     if notify:
         publish_node_changed(node)
 
 
 def remove_descriptor(pod_name: str, namespace: str):
+    if not NOTIFY_DEFAULT:
+        return
     pod_key = _pod_key(pod_name, namespace)
     changed_nodes = []
     with desc_lock:
@@ -131,47 +142,54 @@ def remove_descriptor(pod_name: str, namespace: str):
 
 
 def deploy_or_get_redis():
-    try:
-        service = v1.read_namespaced_service(REDIS_SERVICE_NAME, NAMESPACE)
-        if service.spec.cluster_ip and service.spec.ports:
-            return service.spec.cluster_ip, service.spec.ports[0].port
-    except client.ApiException as e:
-        if e.status != 404:
-            raise
-
     redis_labels = {"project": project_name, "component": "memory-db"}
 
     try:
-        v1.read_namespaced_pod(REDIS_POD_NAME, NAMESPACE)
+        v1.read_namespaced_pod(REDIS_POD_NAME, REDIS_NAMESPACE)
     except client.ApiException as e:
         if e.status != 404:
             raise
-        v1.create_namespaced_pod(
-            namespace=NAMESPACE,
-            body=client.V1Pod(
-                metadata=client.V1ObjectMeta(
-                    name=REDIS_POD_NAME,
-                    labels=redis_labels,
-                ),
-                spec=client.V1PodSpec(
-                    containers=[
-                        client.V1Container(
-                            name=REDIS_POD_NAME,
-                            image="redis:8.2.1",
-                            ports=[client.V1ContainerPort(container_port=REDIS_PORT)],
-                            resources=client.V1ResourceRequirements(
-                                requests={"cpu": "1", "memory": "1G"},
-                                limits={"cpu": "1", "memory": "1G"},
-                            ),
-                        )
-                    ]
-                ),
+    else:
+        v1.delete_namespaced_pod(REDIS_POD_NAME, REDIS_NAMESPACE)
+        while True:
+            try:
+                v1.read_namespaced_pod(REDIS_POD_NAME, REDIS_NAMESPACE)
+                time.sleep(1)
+            except client.ApiException as e:
+                if e.status == 404:
+                    break
+                raise
+
+    v1.create_namespaced_pod(
+        namespace=REDIS_NAMESPACE,
+        body=client.V1Pod(
+            metadata=client.V1ObjectMeta(
+                name=REDIS_POD_NAME,
+                labels=redis_labels,
             ),
-        )
+            spec=client.V1PodSpec(
+                containers=[
+                    client.V1Container(
+                        name=REDIS_POD_NAME,
+                        image="redis:8.2.1",
+                        ports=[client.V1ContainerPort(container_port=REDIS_PORT)],
+                        resources=client.V1ResourceRequirements(
+                            requests={"cpu": "1", "memory": "1G"},
+                            limits={"cpu": "1", "memory": "1G"},
+                        ),
+                    )
+                ]
+            ),
+        ),
+    )
 
     try:
-        service = v1.create_namespaced_service(
-            namespace=NAMESPACE,
+        v1.read_namespaced_service(REDIS_SERVICE_NAME, REDIS_NAMESPACE)
+    except client.ApiException as e:
+        if e.status != 404:
+            raise
+        v1.create_namespaced_service(
+            namespace=REDIS_NAMESPACE,
             body=client.V1Service(
                 metadata=client.V1ObjectMeta(name=REDIS_SERVICE_NAME),
                 spec=client.V1ServiceSpec(
@@ -185,32 +203,23 @@ def deploy_or_get_redis():
                 ),
             ),
         )
-    except client.ApiException as e:
-        if e.status != 409:
-            raise
-        service = v1.read_namespaced_service(REDIS_SERVICE_NAME, NAMESPACE)
 
     while True:
-        pod = v1.read_namespaced_pod(REDIS_POD_NAME, NAMESPACE)
+        pod = v1.read_namespaced_pod(REDIS_POD_NAME, REDIS_NAMESPACE)
         statuses = pod.status.container_statuses or []
         if pod.status.phase == "Running" and any(status.ready for status in statuses):
             break
         time.sleep(1)
 
-    service = v1.read_namespaced_service(REDIS_SERVICE_NAME, NAMESPACE)
+    service = v1.read_namespaced_service(REDIS_SERVICE_NAME, REDIS_NAMESPACE)
     return service.spec.cluster_ip, service.spec.ports[0].port
+
 
 
 def _get_redis():
     global _redis_client
-    if _redis_client is not None:
-        return _redis_client
-
-    redis_host, redis_port = (REDIS_HOST, REDIS_PORT)
-    if not redis_host:
-        redis_host, redis_port = deploy_or_get_redis()
-
-    _redis_client = redis.Redis(redis_host, redis_port)
+    if _redis_client is None:
+        _redis_client = redis.Redis(_redis_host, _redis_port)
     return _redis_client
 
 
@@ -423,7 +432,7 @@ async def prioritize_nodes(data):
 
 async def bind_node(data):
     global pod_requests
-    print(f"Attempting to bind Pod {'PodName'} to Node {data['Node']}...\n")
+    print(f"Attempting to bind Pod {data['PodName']} to Node {data['Node']}...")
     requested_gpu = pod_requests.pop(data["PodName"] + "-" + data["PodNamespace"])
     requested_cpu = requested_gpu["cpu"]
     requested_gpu = requested_gpu["gpu"]
@@ -456,7 +465,7 @@ async def bind_node(data):
             _preload_content=False,
         )
         update_node_resource(data["Node"], requested_cpu, requested_gpu)
-        
+        print("Node bound successfully...\n")
         return {}
     except client.ApiException as e:
         print(f"❌ K8s API Bind failed (Status: {e.status}): {e.reason}")
@@ -497,7 +506,7 @@ async def crupdate(data):
         existing = _get_existing_descriptor(pod_key)
         if existing is not None and _interference_snapshot(existing) == _interference_snapshot(desc):
             return
-        register_descriptor(desc, notify=False)
+        register_descriptor(desc)
 
     if updating_cpu != current_cpu or updating_gpu != current_gpu:
         update_pod(
@@ -581,21 +590,29 @@ app.add_routes(
 )
 
 def event_watcher():
-    # Watch for pod deletion events and update file dynamically
-    for event in w.stream(v1.list_namespaced_pod, namespace=NAMESPACE):
-        obj = event["object"]
-        print("Event:", event["type"], "kind:", obj.kind, "namespace:", obj.metadata.namespace, "name:", obj.metadata.name, "node:", obj.spec.node_name)
+    while True:
+        try:
+            for event in w.stream(v1.list_pod_for_all_namespaces):
+                obj = event["object"]
+                if obj.metadata.namespace.startswith("mehran"):
+                    print("Event:", event["type"], "kind:", obj.kind, "namespace:", obj.metadata.namespace, "name:", obj.metadata.name, "node:", obj.spec.node_name)
 
-        print(obj.metadata.annotations, obj.spec.scheduler_name)
-        print()
-        if obj.spec.scheduler_name != "default-scheduler" and event["type"] == "DELETED" and obj.spec.node_name:
-            using_gpu = int(obj.metadata.annotations.get("gpu.mps/request", 0))
-            using_cpu = int(obj.metadata.annotations.get("cpu.cores/request", 0))
-            update_node_resource(obj.spec.node_name, -using_cpu, -using_gpu)
-            remove_descriptor(obj.metadata.name, obj.metadata.namespace)
-        
+                    print(obj.metadata.annotations, obj.spec.scheduler_name)
+                    print()
+                    if obj.spec.scheduler_name != "default-scheduler" and event["type"] == "DELETED" and obj.spec.node_name:
+                        using_gpu = int(obj.metadata.annotations.get("gpu.mps/request", 0))
+                        using_cpu = int(obj.metadata.annotations.get("cpu.cores/request", 0))
+                        update_node_resource(obj.spec.node_name, -using_cpu, -using_gpu)
+                        remove_descriptor(obj.metadata.name, obj.metadata.namespace)
+        except Exception as e:
+            print(f"watch error, reconnecting: {e}")
+            time.sleep(2)
 
 if __name__ == '__main__':
+    if not NOTIFY_DEFAULT:
+        _write_descriptors({})
+    _redis_host, _redis_port = deploy_or_get_redis()
+    print(f"redis at {_redis_host}:{_redis_port}")
     p = multiprocessing.Process(target=event_watcher,)
     p.start()
     web.run_app(app, host="0.0.0.0", port=9999)

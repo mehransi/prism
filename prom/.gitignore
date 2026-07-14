@@ -1,4 +1,6 @@
 kube.config
+kube_*.config
+prometheus_*.yml
 hostname
 hosts
 resolv.conf

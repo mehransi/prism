@@ -130,6 +130,9 @@ def find_config_for_stage(rate, queue_size, stage, instances, model_params_by_st
         return cache_map[(stage, latency_budget)]
     
     model_params = model_params_by_stage[stage]
+    actions = ["ib", "ic", "ig"]
+    if model_params.get("disable_cpu", "false").lower() == "true":
+        actions.remove("ic")
     h = []
     for item in instances:
         item = (item[0], item[1], {**item[2]})
@@ -137,7 +140,7 @@ def find_config_for_stage(rate, queue_size, stage, instances, model_params_by_st
     
     while sum([ins[0] for ins in h]) < queue_size + rate + 2 * (rate ** .5):
         action_taken = False
-        for action in ["ib", "ic", "ig"]:
+        for action in actions:
             item = heappop(h)
             instance = item[2]
             if action == "ib":
@@ -238,10 +241,12 @@ def scale_down_action(rate, queue_size, stage, instances, model_params_by_stage,
     if selected_instance["gpu"] > 0:
         selected_instance["gpu"] -= GPU_SCALING_STEP
         if selected_instance["gpu"] == 0:
+            if model_params.get("disable_cpu", "false").lower() == "true":
+                return None
             selected_instance["cpu"] = model_params["max_cpu"]
     else:
         selected_instance["cpu"] -= 1
-        if selected_instance["cpu"] == 0:
+        if selected_instance["cpu"] < model_params["base_cpu"]:
             return None
     
     for _ in range(selected_instance["batch"]):
@@ -296,92 +301,92 @@ def scale_down_action(rate, queue_size, stage, instances, model_params_by_stage,
     return None
 
 
-def rightsizing(rates: List[int], model_params_by_stage: Dict[int, dict], pipeline_params: dict):
+# def rightsizing(rates: List[int], model_params_by_stage: Dict[int, dict], pipeline_params: dict):
 
-    stage_cache: Dict[tuple, list] = {}
+#     stage_cache: Dict[tuple, list] = {}
 
-    def stage_min_cost(rate, stage, latency_budget):
-        cache_key = (stage, latency_budget)
-        if cache_key in stage_cache:
-            return stage_cache[cache_key]
+#     def stage_min_cost(rate, stage, latency_budget):
+#         cache_key = (stage, latency_budget)
+#         if cache_key in stage_cache:
+#             return stage_cache[cache_key]
 
-        model_params = model_params_by_stage[stage]
-        best_cost = math.inf
-        best_conf = None
+#         model_params = model_params_by_stage[stage]
+#         best_cost = math.inf
+#         best_conf = None
 
-        for batch in range(1, model_params["max_cpu_batch"] + 1):
-            for cpu in range(1, model_params["max_cpu"] + 1):
-                candidate = {"gpu": 0, "cpu": cpu, "batch": batch}
-                if not check_feasible(rate, candidate, model_params, latency_budget):
-                    continue
-                tp = get_throughput(candidate, model_params)
-                if tp == 0:
-                    continue
-                replicas = math.ceil(rate / tp)
-                cost = replicas * (cpu * COST_C + model_params["RAM"])
-                if cost < best_cost:
-                    best_cost = cost
-                    best_conf = [
-                        candidate
-                        for _ in range(replicas)
-                    ]
+#         for batch in range(1, model_params["max_cpu_batch"] + 1):
+#             for cpu in range(1, model_params["max_cpu"] + 1):
+#                 candidate = {"gpu": 0, "cpu": cpu, "batch": batch}
+#                 if not check_feasible(rate, candidate, model_params, latency_budget):
+#                     continue
+#                 tp = get_throughput(candidate, model_params)
+#                 if tp == 0:
+#                     continue
+#                 replicas = math.ceil(rate / tp)
+#                 cost = replicas * (cpu * COST_C + model_params["RAM"])
+#                 if cost < best_cost:
+#                     best_cost = cost
+#                     best_conf = [
+#                         candidate
+#                         for _ in range(replicas)
+#                     ]
 
-        for batch in range(1, model_params["max_gpu_batch"] + 1):
-            requested_gpu_mem = calculate_gpu_memory(batch, model_params)
-            memory_percentage = 100 * (requested_gpu_mem / DEVICE_MEMORY)
-            memory_percentage = math.ceil(memory_percentage / GPU_SCALING_STEP) * GPU_SCALING_STEP
-            min_gpu = max(memory_percentage, model_params["base_gpu"])
-            for gpu in range(min_gpu, 101, GPU_SCALING_STEP):
-                candidate = {"gpu": gpu, "cpu": 1, "batch": batch}
-                if not check_feasible(rate, candidate, model_params, latency_budget):
-                    continue
-                tp = get_throughput(candidate, model_params)
-                if tp == 0:
-                    continue
-                replicas = math.ceil(rate / tp)
-                cost = replicas * ((gpu * 0.01) * COST_G + COST_C + model_params["RAM"])
-                if cost < best_cost:
-                    best_cost = cost
-                    best_conf = [
-                        candidate
-                        for _ in range(replicas)
-                    ]
+#         for batch in range(1, model_params["max_gpu_batch"] + 1):
+#             requested_gpu_mem = calculate_gpu_memory(batch, model_params)
+#             memory_percentage = 100 * (requested_gpu_mem / DEVICE_MEMORY)
+#             memory_percentage = math.ceil(memory_percentage / GPU_SCALING_STEP) * GPU_SCALING_STEP
+#             min_gpu = max(memory_percentage, model_params["base_gpu"])
+#             for gpu in range(min_gpu, 101, GPU_SCALING_STEP):
+#                 candidate = {"gpu": gpu, "cpu": 1, "batch": batch}
+#                 if not check_feasible(rate, candidate, model_params, latency_budget):
+#                     continue
+#                 tp = get_throughput(candidate, model_params)
+#                 if tp == 0:
+#                     continue
+#                 replicas = math.ceil(rate / tp)
+#                 cost = replicas * ((gpu * 0.01) * COST_G + COST_C + model_params["RAM"])
+#                 if cost < best_cost:
+#                     best_cost = cost
+#                     best_conf = [
+#                         candidate
+#                         for _ in range(replicas)
+#                     ]
 
-        stage_cache[cache_key] = best_conf
-        return best_conf
+#         stage_cache[cache_key] = best_conf
+#         return best_conf
 
-    num_stages = len(model_params_by_stage)
-    slo_end = pipeline_params["SLO"] + 1
-    dp = [[(math.inf, None, 0) for _ in range(slo_end)] for _ in range(num_stages)]
+#     num_stages = len(model_params_by_stage)
+#     slo_end = pipeline_params["SLO"] + 1
+#     dp = [[(math.inf, None, 0) for _ in range(slo_end)] for _ in range(num_stages)]
 
-    for s in range(num_stages):
-        for j in range(LATENCY_STEP, slo_end, LATENCY_STEP):
-            prev_lat = j if s > 0 else 1
-            for k in range(0, prev_lat, LATENCY_STEP):
-                if s > 0 and dp[s-1][k][0] == math.inf:
-                    continue
-                conf = stage_min_cost(rates[s], s, j - k)
-                if conf is None:
-                    continue
+#     for s in range(num_stages):
+#         for j in range(LATENCY_STEP, slo_end, LATENCY_STEP):
+#             prev_lat = j if s > 0 else 1
+#             for k in range(0, prev_lat, LATENCY_STEP):
+#                 if s > 0 and dp[s-1][k][0] == math.inf:
+#                     continue
+#                 conf = stage_min_cost(rates[s], s, j - k)
+#                 if conf is None:
+#                     continue
 
-                new_cost = get_cost(conf, model_params_by_stage[s])
-                if s > 0:
-                    new_cost += dp[s-1][k][0]
-                if new_cost < dp[s][j][0]:               
-                    dp[s][j] = (new_cost, conf, k)
+#                 new_cost = get_cost(conf, model_params_by_stage[s])
+#                 if s > 0:
+#                     new_cost += dp[s-1][k][0]
+#                 if new_cost < dp[s][j][0]:               
+#                     dp[s][j] = (new_cost, conf, k)
 
-    new_instances_by_stage = {}
-    best_latency_budget = slo_end - 1
-    current_stage = num_stages - 1
-    for j in range(LATENCY_STEP, slo_end, LATENCY_STEP):
-        if dp[current_stage][j][0] < dp[current_stage][best_latency_budget][0]:
-            best_latency_budget = j
-    for s in range(num_stages - 1, -1, -1):
-        print("here", s, best_latency_budget)
-        new_instances_by_stage[s] = dp[s][best_latency_budget][1]
-        best_latency_budget = dp[s][best_latency_budget][2]
+#     new_instances_by_stage = {}
+#     best_latency_budget = slo_end - 1
+#     current_stage = num_stages - 1
+#     for j in range(LATENCY_STEP, slo_end, LATENCY_STEP):
+#         if dp[current_stage][j][0] < dp[current_stage][best_latency_budget][0]:
+#             best_latency_budget = j
+#     for s in range(num_stages - 1, -1, -1):
+#         print("here", s, best_latency_budget)
+#         new_instances_by_stage[s] = dp[s][best_latency_budget][1]
+#         best_latency_budget = dp[s][best_latency_budget][2]
 
-    return new_instances_by_stage
+#     return new_instances_by_stage
 
 
 def fa2(rates: List[int], model_params_by_stage: Dict[int, dict], pipeline_params: dict, gpus: List[int], cpus: List[int]):
@@ -469,6 +474,8 @@ def check_feasible(rate, instance, model_params, latency_budget):
     if instance["cpu"] > model_params["max_cpu"]:
         return False
     if instance["gpu"] == 0 and (instance["batch"] > instance["cpu"] or instance["cpu"] < model_params["base_cpu"]):
+        return False
+    if model_params.get("disable_cpu", "false").lower() == "true" and instance["gpu"] == 0:
         return False
     
     lat = get_latency(instance, model_params)
@@ -602,20 +609,20 @@ if __name__ == "__main__":
     # for ins in new_instances:
     #     print(ins)
     
-    print("RightSizing")
-    t = time.perf_counter()
-    new_instances = rightsizing([125, 125], model_params_by_s, {"SLO": 500})
-    print(new_instances, "rightsizing took", time.perf_counter() - t)
-    for s in new_instances:
-        print("cost", s,get_cost(new_instances[s], model_params_by_s[s]))
-        for ins in new_instances[s]:
-            print(
-                s,
-                get_latency(ins, model_params_by_s[s]),
-                get_queuing(100, ins["batch"])
-            )
+    # print("RightSizing")
+    # t = time.perf_counter()
+    # new_instances = rightsizing([125, 125], model_params_by_s, {"SLO": 500})
+    # print(new_instances, "rightsizing took", time.perf_counter() - t)
+    # for s in new_instances:
+    #     print("cost", s,get_cost(new_instances[s], model_params_by_s[s]))
+    #     for ins in new_instances[s]:
+    #         print(
+    #             s,
+    #             get_latency(ins, model_params_by_s[s]),
+    #             get_queuing(100, ins["batch"])
+    #         )
     
-    print()
+    # print()
     print("fa2")
     t = time.perf_counter()
     new_instances = fa2([100, 100], model_params_by_s, {"SLO": 500}, [20, 10], [1, 1])

@@ -1,0 +1,22 @@
+{
+    "name": "llm-decode-container",
+    "image": "mehransi/main:adaip-llm-decode",
+    "request_mem": "3Gi",
+    "limit_mem": "3Gi",
+    "image_pull_policy": "Always",
+    "volume_mounts": [
+        {"mount_path": "/tmp/nvidia-mps", "name": "mps-pipe"}
+    ],
+    "env_vars": {
+        "NEXT_TARGET_ENDPOINT": "",
+        "QUEUE_ENDPOINT": "",
+        "PORT": "8000",
+        "MODEL_DIR": "./model_store/SmolLM2-135M-Instruct",
+        "MAX_NEW_TOKENS": "32",
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "PYTHONUNBUFFERED": "1",
+        "NVIDIA_VISIBLE_DEVICES": "all"
+    },
+    "container_ports": [8000]
+}

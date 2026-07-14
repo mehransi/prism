@@ -19,6 +19,8 @@ DEFAULT_BUCKETS = [
     0.9, 1.0, 1.2, 1.5, 1.7, 2, 3, 4, 5, 7, 10, float("inf"),
 ]
 DEFAULT_BUCKETS.append(float(sys.argv[1]))  # Add SLO to buckets
+EXPORTER_PORT = int(sys.argv[2])
+EXPORTER_METRICS_PORT = int(sys.argv[3])
 DEFAULT_BUCKETS = sorted(set(DEFAULT_BUCKETS))
 
 
@@ -104,5 +106,5 @@ app.add_routes(
 )
 
 if __name__ == "__main__":
-    start_http_server(8009)
-    web.run_app(app, host="0.0.0.0", port=8008)
+    start_http_server(EXPORTER_METRICS_PORT)
+    web.run_app(app, host="0.0.0.0", port=EXPORTER_PORT)

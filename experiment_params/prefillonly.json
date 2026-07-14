@@ -1,0 +1,49 @@
+{
+    "SLO": 300,
+    "vertical_stabilization": 5,
+    "stages": [
+        {
+            "stage_name": "prefill",
+            "port": 8000,
+            "model_params": {
+                "model": "SmolLM2-135M-prefill",
+                "seq_len": 128,
+                "output_len": 0,
+                "base_gpu": 10,
+                "max_gpu": 40,
+                "max_cpu": 4,
+                "base_cpu": 1,
+                "RAM": 10,
+                "max_gpu_batch": 8,
+                "max_cpu_batch": 4,
+                "gpu_mem_constant": 456,
+                "gpu_mem_per_batch": 53.5,
+                "cpu_latency_map": {
+                    "(1, 1)": 257,
+                    "(2, 1)": 139,
+                    "(2, 2)": 268,
+                    "(3, 1)": 99,
+                    "(3, 2)": 189,
+                    "(3, 3)": 280,
+                    "(4, 1)": 79,
+                    "(4, 2)": 149,
+                    "(4, 3)": 221,
+                    "(4, 4)": 297
+                },
+                "alpha_gpu": 8.5,
+                "beta_gpu": 5.0,
+                "ppg": 0.684931506849315
+            },
+            "container_config": {},
+            "pod_labels": {
+                "pipeline": "prefill_only",
+                "component": "model-server",
+                "stage": "prefill-only-prefill",
+                "project": "adaip"
+            },
+            "pod_volumes": [
+                {"name": "mps-pipe", "host_path": {"path": "/tmp/nvidia-mps"}}
+            ]
+        }
+    ]
+}

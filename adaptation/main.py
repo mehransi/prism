@@ -17,7 +17,6 @@ from kube_resources.pods import create_pod, get_pod, delete_pod, get_pods, updat
 from optimizer import (
     upscaler,
     downscaler,
-    rightsizing,
     get_latency,
     get_queuing,
     fa2,
@@ -639,12 +638,20 @@ class PipelineAdapter:
             f"datetime={str(datetime.now())}, inside scale_out stage {stage_idx}"
         )
         mp = self.model_params_by_stage[stage_idx]
-        config = {
-            "gpu": 0,
-            "cpu": mp["base_cpu"],
-            "batch": 1,
-            "batch_timeout": 0,
-        }
+        if mp.get("disable_cpu", "false").lower() == "true":
+            config = {
+                "gpu": mp["base_gpu"],
+                "cpu": 1,
+                "batch": 1,
+                "batch_timeout": 0,
+            }
+        else:
+            config = {
+                "gpu": 0,
+                "cpu": mp["base_cpu"],
+                "batch": 1,
+                "batch_timeout": 0,
+            }
         await self.create_pod(stage_idx, config)
         async with self.scale_out_lock:
             self.scale_out_in_progress[stage_idx] = False

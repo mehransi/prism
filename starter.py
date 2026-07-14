@@ -4,6 +4,7 @@ import csv
 import cv2
 import requests
 import subprocess
+import redis
 import json
 import math
 import os
@@ -37,6 +38,13 @@ COST_G = float(os.getenv("COST_G", 260))  # 0.26$/h per device (RTX 4070 Ti Supe
 GPU_SCALING_STEP = int(os.getenv("GPU_SCALING_STEP", 10))
 
 pipeline_name = sys.argv[1]
+PREFILL_ONLY_PIPELINES = frozenset({"prefillonly", "prefillonlyqwen"})
+LLM_PIPELINES = frozenset({"llm", *PREFILL_ONLY_PIPELINES})
+TOKENIZER_BY_PIPELINE = {
+    "llm": "HuggingFaceTB/SmolLM2-135M-Instruct",
+    "prefillonly": "HuggingFaceTB/SmolLM2-135M-Instruct",
+    "prefillonlyqwen": "qwen/Qwen2.5-1.5B-Instruct",
+}
 adapter_type = sys.argv[2]
 assert adapter_type in [project_name, "fa2", "il"], (
     f"Adapter type must be one of {{{project_name}, fa2, il}}"
@@ -59,7 +67,9 @@ with open(f"experiment_params/{pipeline_name}.json") as f:
 STD_ADDITION = 2
 QUEUEING_DIST = "gamma"
 
-namespace = "mehran"
+namespace = os.environ["K8S_NAMESPACE"]
+assert namespace in ["mehran", "mehran1", "mehran2"]
+
 GET_METRICS_INTERVAL = 1
 FIRST_DECIDE_DELAY_MINUTES = 0.5
 
@@ -79,6 +89,18 @@ if workload_type == "twitter":
     wl_divider = 1
 elif workload_type == "azure":
     wl_divider = 8
+else:
+    if pipeline_name == "prefillonlyqwen":
+        wl_divider = 10
+    elif pipeline_name == "prefillonly":
+        wl_divider = 3
+    else:
+        wl_divider = 4
+
+
+# if pipeline_name == "prefillonly":
+#     wl_divider *= .5
+
 
 wl = list(map(lambda x: round(max(1, int(x) / wl_divider)), wl.split()))
 
@@ -117,7 +139,7 @@ def latency_gpu(g, b, mp):
     return lbb / sug
 
 
-LATENCY_MULTIPLIER = 1.05
+LATENCY_MULTIPLIER = 1.02
 
 def stage_latency(instance, mp):
     if instance["gpu"] > 0:
@@ -150,14 +172,14 @@ if adapter_type == "fa2":
         initial_gpus[i] = mp["base_gpu"]
         ins = {"cpu": 1, "gpu": mp["base_gpu"], "batch": 1}
         tp = stage_throughput(ins, mp)
-        initial_replicas[i] = max(1, math.ceil(inferline_base_arrival / tp))
+        initial_replicas[i] = max(1, math.ceil((inferline_base_arrival + 2 * (inferline_base_arrival ** .5)) / tp))
 elif adapter_type == "il":
     initial_cpus = [1] * num_stages
     initial_batches = [1] * num_stages
     initial_gpus = [pipeline_config["stages"][stage]["model_params"]["max_gpu"] for stage in range(num_stages)]
     for i in range(num_stages):
         tp = 1000 // stage_latency({"cpu": initial_cpus[i], "gpu": initial_gpus[i], "batch": 1}, pipeline_config["stages"][i]["model_params"])
-        initial_replicas[i] = math.ceil(inferline_base_arrival / tp)
+        initial_replicas[i] = max(1, math.ceil((inferline_base_arrival + 2 * (inferline_base_arrival ** .5)) / tp))
     
     def get_cost(replicas, gpus, cpus):
         cost = 0
@@ -176,8 +198,8 @@ elif adapter_type == "il":
                 return False
             l = stage_latency({"cpu": cpu_list[stage], "gpu": gpu_list[stage], "batch": batch_list[stage]}, pipeline_config["stages"][stage]["model_params"])
             tp = replica_list[stage] * int(1000 * batch_list[stage] / l)
-            print("hhhhhhhhhhhhhhhh", tp, inferline_base_arrival, replica_list, batch_list, l)
-            if tp < inferline_base_arrival:
+            print("hhhhhhhhhhhhhhhh", tp,  inferline_base_arrival + 2 * (inferline_base_arrival ** .5), replica_list, batch_list, l)
+            if tp < inferline_base_arrival + 2 * (inferline_base_arrival ** .5):
                 return False
             e2e += l + get_queuing(batch_list[stage], inferline_base_arrival)
         if e2e > SLO:
@@ -218,6 +240,8 @@ elif adapter_type == "il":
                     if gpu_clone[stage] > GPU_SCALING_STEP:
                         gpu_clone[stage] -= GPU_SCALING_STEP
                     elif gpu_clone[stage] == pipeline_config["stages"][stage]["model_params"]["base_gpu"]:
+                        if pipeline_config["stages"][stage]["model_params"].get("disable_cpu", "false").lower() == "true":
+                            continue
                         gpu_clone[stage] = 0
                         cpu_clone[stage] = pipeline_config["stages"][stage]["model_params"]["max_cpu"]
                     else:
@@ -240,19 +264,26 @@ elif adapter_type == project_name:
         for i in range(num_stages):
             mp = pipeline_config["stages"][i]["model_params"]
             initial_gpus[i] = mp["base_gpu"]
-            initial_replicas[i] = 2
+            if pipeline_name in PREFILL_ONLY_PIPELINES:
+                initial_replicas[i] = 1
+            else:
+                initial_replicas[i] = 2
             initial_batches[i] = 4
     else:
         for i in range(num_stages):
             mp = pipeline_config["stages"][i]["model_params"]
-            ins = {"cpu": mp["min_cpu"], "gpu": 0, "batch": 1}
-            tp = stage_throughput(ins, mp)
-            initial_replicas[i] = max(1, math.ceil(max(workload[:30]) / max(1, tp)))
-
+            if pipeline_name == "prefillonlyqwen":
+                initial_gpus[i] = 30
+            elif pipeline_name == "prefillonly":
+                initial_gpus[i] = 20
+            else:
+                initial_gpus[i] = mp["base_gpu"]
+            initial_replicas[i] = 1
+            initial_batches[i] = 4
 
 drop_after = int(SLO * DROP_MULTIPLIER)
 
-ADAPTER_DEPLOY_NAME = f"{project_name}-pipeline-adapter"
+ADAPTER_DEPLOY_NAME = f"{project_name}-pipeline-{pipeline_name}-adapter"
 
 QUEUE_PORT = 8000
 ADAPTER_PORT = 8000
@@ -261,7 +292,9 @@ REDIS_SERVICE_NAME = f"{project_name}-redis"
 REDIS_PORT = 6379
 
 EXPORTER_IP = os.environ["NODE_IP"]
-EXPORTER_PORT = 8008
+EXPORTER_PORT = os.environ["EXPORTER_PORT"]
+EXPORTER_METRICS_PORT = os.environ["EXPORTER_METRICS_PORT"]
+assert int(EXPORTER_METRICS_PORT) in [8009, 8019, 8029]  # targets in prometheus.yml
 
 print(f"{initial_cpus=}")
 print(f"{initial_gpus=}")
@@ -271,42 +304,21 @@ print(f"inferline_base_arrival={inferline_base_arrival}")
 print(f"max workload={max(workload)}")
 
 
-def deploy_or_get_redis():
+REDIS_PIPELINE_KEY = f"{project_name}-pipeline-{pipeline_name}"
+
+def get_redis():
     try:
-        service = get_service(REDIS_SERVICE_NAME, namespace)
-    except Exception:
-        service = None
-
-    if service:
-        return service["cluster_ip"], service["port"]
-
-    redis_labels = {"project": project_name, "component": "memory-db"}
-    create_deployment(
-        REDIS_SERVICE_NAME,
-        [
-            {
-                "name": REDIS_SERVICE_NAME,
-                "image": "redis:8.2.1",
-                "request_mem": "1G",
-                "request_cpu": "1",
-                "limit_mem": "1G",
-                "limit_cpu": "1",
-                "container_ports": [REDIS_PORT],
-            }
-        ],
-        replicas=1,
-        namespace=namespace,
-        labels=redis_labels,
-    )
-    service = create_service(
-        REDIS_SERVICE_NAME,
-        target_port=REDIS_PORT,
-        port=REDIS_PORT,
-        selector=redis_labels,
-        namespace=namespace,
-    )
-    wait_till_pod_is_ready(REDIS_SERVICE_NAME, namespace)
+        service = get_service(REDIS_SERVICE_NAME, "default")
+    except Exception as e:
+        raise RuntimeError(
+            f"{REDIS_SERVICE_NAME} not found in namespace default. "
+            "Start scheduler/scheduler_extender.py first."
+        ) from e
     return service["cluster_ip"], service["port"]
+
+
+def clear_redis_pipeline_state(redis_host, redis_port):
+    redis.Redis(redis_host, redis_port).delete(REDIS_PIPELINE_KEY)
 
 
 def deploy_queues():
@@ -605,6 +617,59 @@ def query_metrics(prom_endpoint, event: Event):
             writer.writerow(metrics)
 
 
+
+def _tokenizer_for_pipeline(name):
+    from transformers import AutoTokenizer
+
+    model_id = TOKENIZER_BY_PIPELINE.get(name)
+    if model_id is None:
+        raise NotImplementedError(f"No tokenizer configured for pipeline {name}")
+    return AutoTokenizer.from_pretrained(model_id)
+
+
+def _tok_len(text, pipeline):
+    return len(_tokenizer_for_pipeline(pipeline)(text).input_ids)
+
+
+def make_prompt(target_len, pipeline=pipeline_name):
+    best = None
+    count = target_len
+    for _ in range(4 * target_len + 64):
+        text = " ".join(["the"] * count)
+        length = _tok_len(text, pipeline)
+        if best is None or abs(length - target_len) < abs(best[1] - target_len):
+            best = (text, length)
+        if length == target_len:
+            return text, length
+        count = max(0, count + (1 if length < target_len else -1))
+    print(f"  warn: target {target_len} tokenizes to {best[1]}")
+    return best
+
+
+def write_prometheus_config(metrics_port: int, k8s_namespace: str, path: str) -> None:
+    """Write a Prometheus config scoped to one experiment."""
+    config = f"""global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: adaip-latency
+    metrics_path: /metrics
+    scrape_interval: 1s
+    static_configs:
+      - targets: ["localhost:{metrics_port}"]
+  - job_name: kubernetes-pods
+    scrape_interval: 1s
+    kubernetes_sd_configs:
+      - kubeconfig_file: /etc/kube.config
+        role: pod
+        namespaces:
+          names: [{k8s_namespace}]
+"""
+    with open(path, "w") as f:
+        f.write(config)
+
+
 if __name__ == "__main__":
     os.system(f"microk8s kubectl create ns {namespace}")
     os.system(
@@ -619,11 +684,23 @@ if __name__ == "__main__":
         f"--clusterrole=pod-resizer --serviceaccount={namespace}:default"
     )
 
-    prometheus_port = 32000
-    prometheus_container_name = f"{project_name}_prometheus"
-    os.system(f"microk8s config > ./prom/kube.config")
+    prometheus_port = os.environ["PROMETHEUS_PORT"]  # e.g., 32000
+    prometheus_container_name = f"{project_name}_{pipeline_name}_prometheus"
+    prom_config_path = f"./prom/prometheus_{namespace}_{pipeline_name}.yml"
+    kube_config_path = f"./prom/kube_{namespace}_{pipeline_name}.config"
+    write_prometheus_config(int(EXPORTER_METRICS_PORT), namespace, prom_config_path)
+
+    os.system(f"docker stop {prometheus_container_name}")
+    time.sleep(1)
+    os.system(f"docker rm {prometheus_container_name}")
+    time.sleep(1)
+
+    os.system(f"microk8s config > {kube_config_path}")
+
     os.system(
-        f"docker run --name {prometheus_container_name} -d --net=host -v ./prom:/etc "
+        f"docker run --name {prometheus_container_name} -d --net=host "
+        f"-v {kube_config_path}:/etc/kube.config "
+        f"-v {prom_config_path}:/etc/prometheus.yml "
         f"prom/prometheus --config.file=/etc/prometheus.yml --web.listen-address=0.0.0.0:{prometheus_port}"
     )
 
@@ -647,7 +724,7 @@ if __name__ == "__main__":
         next_target_endpoints[i] = queue_endpoints[i + 1]
     next_target_endpoints[num_stages - 1] = f"{EXPORTER_IP}:{EXPORTER_PORT}"
 
-    redis_host, redis_port = deploy_or_get_redis()
+    redis_host, redis_port = get_redis()
 
     prometheus_endpoint = f"{os.environ['NODE_IP']}:{prometheus_port}"
 
@@ -663,11 +740,9 @@ if __name__ == "__main__":
         im = cv2.imread(f"./zidane.jpg")
         im = cv2.resize(im, dsize=(640, 640), interpolation=cv2.INTER_CUBIC)
         encoded = base64.b64encode(cv2.imencode(".jpeg", im)[1].tobytes()).decode("utf-8")
-    elif pipeline_name == "llm":
-        encoded = (
-            "Explain the theory of relativity in simple terms that a curious "
-            "high-school student would understand."
-        )
+    elif pipeline_name in LLM_PIPELINES:
+        seq_len = pipeline_config["stages"][0]["model_params"].get("seq_len", 128)
+        encoded, _ = make_prompt(seq_len, pipeline=pipeline_name)
     else:
         raise NotImplementedError(f"Workload encoding not defined for pipeline {pipeline_name}")
 
@@ -689,7 +764,7 @@ if __name__ == "__main__":
     else:
         exporter_args = [str(SLO / 1000)]
     exporter = subprocess.Popen(
-        ["python", f"pipelines/exporter_pipeline_{pipeline_name}.py", *exporter_args]
+        ["python", f"pipelines/exporter_pipeline_{pipeline_name}.py", *exporter_args, str(EXPORTER_PORT), str(EXPORTER_METRICS_PORT)]
     )
     time.sleep(FIRST_DECIDE_DELAY_MINUTES * 10)
     event = Event()
@@ -697,7 +772,7 @@ if __name__ == "__main__":
     query_task.start()
 
     svc = get_service(
-        f"queue-{pipeline_config['stages'][0]['stage_name']}-svc", "mehran"
+        f"queue-{pipeline_config['stages'][0]['stage_name']}-svc", namespace
     )
 
     tester = MyLoadTester(
@@ -732,3 +807,8 @@ if __name__ == "__main__":
     os.system(f"docker rm {prometheus_container_name}")
     time.sleep(1)
     os.system(f"kill -9 {exporter.pid}")
+    clear_redis_pipeline_state(redis_host, redis_port)
+    time.sleep(10)
+
+
+#  NODE_IP="192.168.0.105" K8S_NAMESPACE="mehran" EXPORTER_PORT="8008" EXPORTER_METRICS_PORT="8009" PROMETHEUS_PORT="32000" python starter.py prefillonly adaip twitter 1
