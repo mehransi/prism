@@ -24,7 +24,8 @@ def _get_cached_gamma(b: int, rate: int) -> int:
         return 0
     key = (b, rate)
     if key not in _GAMMA_CACHE:
-        _GAMMA_CACHE[key] = math.ceil(1000 * gamma.ppf(0.99, a=b-1, scale=1/rate))
+        q = int(os.getenv("LATENCY_SLO_PERCENTILE", "99")) / 100
+        _GAMMA_CACHE[key] = math.ceil(1000 * gamma.ppf(q, a=b-1, scale=1/rate))
     return _GAMMA_CACHE[key]
 
 
@@ -78,7 +79,10 @@ def get_cost(instance_list: list, model_params: dict) -> float:
 
 
 def get_throughput(instance: dict, model_params: dict) -> int:
-    return int(1000 * instance["batch"] / get_latency(instance, model_params))
+    lat = get_latency(instance, model_params)
+    out = int(model_params.get("output_len", 0))
+    steps = max(out, 1)
+    return int(1000 * instance["batch"] / (lat * steps))
 
 
 def upscaler(rates: List[int], queue_sizes: List[int], instances_by_stage: Dict[int, List[dict]], model_params_by_stage: Dict[int, dict], pipeline_params: dict):

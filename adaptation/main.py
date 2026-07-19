@@ -44,7 +44,7 @@ class PipelineAdapter:
         self.k8s_namespace = os.environ["K8S_NAMESPACE"]
         self.pipeline_slo = int(os.environ["LATENCY_SLO"])
         self.scale_out_threshold = float(os.getenv("SCALE_OUT_THRESHOLD", 0.7))
-        self.interference_delta_threshold = float(os.getenv("INTERFERENCE_DELTA_THRESHOLD", "0.05"))
+        self.interference_delta_threshold = float(os.environ["INTERFERENCE_DELTA_THRESHOLD"])
         self.model_params_by_stage = _load_indexed_dict("MODEL_PARAMS_BY_STAGE")
         self.container_config_by_stage = _load_indexed_dict("CONTAINER_CONFIG_BY_STAGE")
         self.pod_volumes_by_stage = _load_indexed_dict("POD_VOLUMES_BY_STAGE")

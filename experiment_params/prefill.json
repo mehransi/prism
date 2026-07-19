@@ -1,8 +1,8 @@
 {
     "name": "llm-prefill-container",
     "image": "mehransi/main:adaip-llm-prefill",
-    "request_mem": "10Gi",
-    "limit_mem": "10Gi",
+    "request_mem": "6Gi",
+    "limit_mem": "6Gi",
     "image_pull_policy": "Always",
     "volume_mounts": [
         {"mount_path": "/tmp/nvidia-mps", "name": "mps-pipe"}

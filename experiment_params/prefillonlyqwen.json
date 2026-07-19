@@ -1,6 +1,8 @@
 {
-    "SLO": 300,
+    "SLO": 200,
+    "SLO_PERCENTILE": 95,
     "vertical_stabilization": 5,
+    "INTERFERENCE_DELTA_THRESHOLD": 0.2,
     "stages": [
         {
             "stage_name": "prefillqwen",
@@ -11,12 +13,12 @@
                 "output_len": 0,
                 "base_gpu": 10,
                 "max_gpu": 50,
-                "max_cpu": 4,
+                "max_cpu": 1,
                 "base_cpu": 1,
                 "disable_cpu": "true",
-                "RAM": 16,
+                "RAM": 10,
                 "max_gpu_batch": 8,
-                "max_cpu_batch": 4,
+                "max_cpu_batch": 1,
                 "gpu_mem_constant": 3285,
                 "gpu_mem_per_batch": 154,
                 "cpu_latency_map": {

@@ -13,7 +13,7 @@
                 "max_gpu": 40,
                 "max_cpu": 4,
                 "base_cpu": 1,
-                "RAM": 10,
+                "RAM": 6,
                 "max_gpu_batch": 8,
                 "max_cpu_batch": 4,
                 "gpu_mem_constant": 456,

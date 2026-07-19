@@ -1,9 +1,3 @@
-"""Pipeline exporter for the single-stage Qwen prefill-only pipeline.
-
-Receives finished requests from the prefill stage (last stage) and exports
-queue, prefill, and end-to-end latency histograms. Uses the scalar ``SLO``
-from ``experiment_params/prefillonlyqwen.json`` (argv[1], seconds).
-"""
 import sys
 from aiohttp import web
 import json
@@ -30,7 +24,7 @@ queue_stage0_histogram = Histogram(
     "queue_stage0_latency", "queue stage0 latency", buckets=DEFAULT_BUCKETS
 )
 prefill_histogram = Histogram(
-    "prefill_latency", "Prefill latency", buckets=DEFAULT_BUCKETS
+    "prefillqwen_latency", "Prefill latency", buckets=DEFAULT_BUCKETS
 )
 e2e_histogram = Histogram(
     "prefillonlyqwen_e2e_latency",

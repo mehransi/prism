@@ -1,6 +1,7 @@
 {
     "SLO": 600,
     "vertical_stabilization": 5,
+    "INTERFERENCE_DELTA_THRESHOLD": 0.3,
     "stages": [
         {
             "stage_name": "detector",

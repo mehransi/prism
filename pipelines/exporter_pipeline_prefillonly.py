@@ -1,9 +1,3 @@
-"""Pipeline exporter for the single-stage `prefill_only` pipeline.
-
-Receives finished requests from the prefill stage (last stage) and exports
-queue, prefill, and end-to-end latency histograms. Uses the scalar ``SLO``
-from ``experiment_params/prefill_only.json`` (argv[1], seconds).
-"""
 import sys
 from aiohttp import web
 import json

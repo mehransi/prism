@@ -27,6 +27,8 @@ class Server:
         
         self.mps_proc = None
         self.mps_conn = None
+        self.goconn = None
+        self.gop = None
         self.current_mps = 0
         torch.set_num_threads(1)
         self.__class__.ipc_enabled = True
@@ -349,6 +351,15 @@ def add_base_routes(app: web.Application, server: Server):
         global stop_event
         print("Received shutdown signal, stopping main loop...")
         stop_event.set()
+        loop = asyncio.get_event_loop()
+        if server.mps_conn:
+            await loop.run_in_executor(None, server.mps_conn.send, "deactivate")
+            await loop.run_in_executor(None, server.mps_conn.close)
+            await loop.run_in_executor(None, server.mps_proc.join)
+        if server.goconn:
+            await loop.run_in_executor(None, server.goconn.send, "deactivate")
+            await loop.run_in_executor(None, server.goconn.close)
+            await loop.run_in_executor(None, server.gop.join)
     app.on_shutdown.append(on_shutdown)
 
 

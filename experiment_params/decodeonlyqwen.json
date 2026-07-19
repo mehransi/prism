@@ -1,0 +1,51 @@
+{
+    "SLO": 75,
+    "vertical_stabilization": 5,
+    "INTERFERENCE_DELTA_THRESHOLD": 0.2,
+    "stages": [
+        {
+            "stage_name": "decodeqwen",
+            "port": 8000,
+            "model_params": {
+                "model": "qwen2.5-1.5B-Instruct-decode",
+                "seq_len": 128,
+                "output_len": 16,
+                "base_gpu": 10,
+                "max_gpu": 30,
+                "max_cpu": 1,
+                "base_cpu": 1,
+                "disable_cpu": "true",
+                "RAM": 10,
+                "max_gpu_batch": 16,
+                "max_cpu_batch": 1,
+                "gpu_mem_constant": 3405,
+                "gpu_mem_per_batch": 57,
+                "cpu_latency_map": {
+                    "(1, 1)": 900,
+                    "(2, 1)": 500,
+                    "(2, 2)": 560,
+                    "(3, 1)": 380,
+                    "(3, 2)": 430,
+                    "(3, 3)": 480,
+                    "(4, 1)": 300,
+                    "(4, 2)": 340,
+                    "(4, 3)": 390,
+                    "(4, 4)": 440
+                },
+                "alpha_gpu": 0.6666666666666665,
+                "beta_gpu": 18.666666666666668,
+                "ppg": 0.5208333333333333
+            },
+            "container_config": {},
+            "pod_labels": {
+                "pipeline": "decode_only_qwen",
+                "component": "model-server",
+                "stage": "decode-only-qwen",
+                "project": "adaip"
+            },
+            "pod_volumes": [
+                {"name": "mps-pipe", "host_path": {"path": "/tmp/nvidia-mps"}}
+            ]
+        }
+    ]
+}

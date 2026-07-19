@@ -210,5 +210,6 @@ __marimo__/
 
 *.jpg
 workload*.txt
+!workload-manual.txt
 
 .vscode/

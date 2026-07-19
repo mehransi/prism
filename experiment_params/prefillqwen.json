@@ -1,8 +1,8 @@
 {
     "name": "llm-prefill-qwen-container",
     "image": "mehransi/main:adaip-llm-prefill-qwen",
-    "request_mem": "16Gi",
-    "limit_mem": "16Gi",
+    "request_mem": "10Gi",
+    "limit_mem": "10Gi",
     "image_pull_policy": "Always",
     "volume_mounts": [
         {"mount_path": "/tmp/nvidia-mps", "name": "mps-pipe"}

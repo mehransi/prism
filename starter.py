@@ -17,7 +17,7 @@ from multiprocessing import Manager
 from threading import Thread, Event
 
 from utils import PrometheusClient
-
+from scipy.stats import gamma
 
 os.system(f"mkdir -p {os.environ['HOME']}/.kube")
 os.system(f"microk8s config > {os.environ['HOME']}/.kube/config")
@@ -39,11 +39,17 @@ GPU_SCALING_STEP = int(os.getenv("GPU_SCALING_STEP", 10))
 
 pipeline_name = sys.argv[1]
 PREFILL_ONLY_PIPELINES = frozenset({"prefillonly", "prefillonlyqwen"})
-LLM_PIPELINES = frozenset({"llm", *PREFILL_ONLY_PIPELINES})
+DECODE_ONLY_PIPELINES = frozenset({"decodeonlyqwen"})
+LLM_PIPELINES = frozenset({"llm", *PREFILL_ONLY_PIPELINES, *DECODE_ONLY_PIPELINES})
 TOKENIZER_BY_PIPELINE = {
     "llm": "HuggingFaceTB/SmolLM2-135M-Instruct",
     "prefillonly": "HuggingFaceTB/SmolLM2-135M-Instruct",
     "prefillonlyqwen": "qwen/Qwen2.5-1.5B-Instruct",
+    "decodeonlyqwen": "qwen/Qwen2.5-1.5B-Instruct",
+}
+# Qwen2.5-1.5B KV geometry for decode-only fabricated caches.
+DECODE_KV_BY_PIPELINE = {
+    "decodeonlyqwen": {"num_layers": 28, "num_heads": 2, "head_dim": 128},
 }
 adapter_type = sys.argv[2]
 assert adapter_type in [project_name, "fa2", "il"], (
@@ -91,11 +97,13 @@ elif workload_type == "azure":
     wl_divider = 8
 else:
     if pipeline_name == "prefillonlyqwen":
-        wl_divider = 10
+        wl_divider = 12.85
+    elif pipeline_name == "decodeonlyqwen":
+        wl_divider = 60
     elif pipeline_name == "prefillonly":
-        wl_divider = 3
+        wl_divider = 3.75
     else:
-        wl_divider = 4
+        wl_divider = 5.85
 
 
 # if pipeline_name == "prefillonly":
@@ -118,6 +126,7 @@ else:
 
 
 SLO = pipeline_config.get("SLO") or (pipeline_config["ttft"] + pipeline_config["tpot"])
+SLO_PERCENTILE = pipeline_config.get("SLO_PERCENTILE", 99)
 num_stages = len(pipeline_config["stages"])
 
 TTFT_SLO = pipeline_config.get("ttft")
@@ -154,10 +163,9 @@ def stage_throughput(instance, mp):
 
 
 def get_queuing(batch, rate):
-    from scipy.stats import gamma
     if batch == 1:
         return 0
-    return math.ceil(1000 * gamma.ppf(0.99, a=batch-1, scale=1/rate))
+    return math.ceil(1000 * gamma.ppf(SLO_PERCENTILE / 100, a=batch-1, scale=1/rate))
 
 
 initial_replicas = [1] * num_stages
@@ -264,22 +272,29 @@ elif adapter_type == project_name:
         for i in range(num_stages):
             mp = pipeline_config["stages"][i]["model_params"]
             initial_gpus[i] = mp["base_gpu"]
-            if pipeline_name in PREFILL_ONLY_PIPELINES:
-                initial_replicas[i] = 1
-            else:
-                initial_replicas[i] = 2
-            initial_batches[i] = 4
+            ins = {"cpu": 1, "gpu": mp["base_gpu"], "batch": 1}
+            tp = stage_throughput(ins, mp)
+            initial_replicas[i] = max(1, math.ceil((inferline_base_arrival + 2 * (inferline_base_arrival ** .5)) / tp))
     else:
         for i in range(num_stages):
             mp = pipeline_config["stages"][i]["model_params"]
             if pipeline_name == "prefillonlyqwen":
                 initial_gpus[i] = 30
+                initial_batches[i] = 2
+            elif pipeline_name == "decodeonlyqwen":
+                initial_gpus[i] = 20
+                initial_batches[i] = 16
             elif pipeline_name == "prefillonly":
                 initial_gpus[i] = 20
+                initial_batches[i] = 2
             else:
-                initial_gpus[i] = mp["base_gpu"]
+                if i == 0:
+                    initial_gpus[i] = 30
+                    initial_batches[i] = 14
+                else:
+                    initial_gpus[i] = mp["base_gpu"]
+                    initial_batches[i] = 14
             initial_replicas[i] = 1
-            initial_batches[i] = 4
 
 drop_after = int(SLO * DROP_MULTIPLIER)
 
@@ -339,6 +354,9 @@ def deploy_queues():
             "PIPELINE_SLO": SLO,
             "EXPORT_REQUESTS_TOTAL": 1,
         }
+        # Decode-only submits base64 KV caches; allow large queue bodies.
+        if pipeline_name in DECODE_ONLY_PIPELINES:
+            env_vars["QUEUE_MAX_BODY"] = str(1024 ** 3)
 
         create_deployment(
             f"queue-{stage_name}",
@@ -413,8 +431,10 @@ def deploy_adapter(next_target_endpoints, prometheus_endpoint, queue_endpoints, 
                     "SCHEDULER_PORT": "9999",
                     "K8S_NAMESPACE": namespace,
                     "LATENCY_SLO": SLO,
-                    "LATENCY_MULTIPLIER": LATENCY_MULTIPLIER,
-                    "DEVICE_MEMORY": DEVICE_MEMORY,
+                    "LATENCY_SLO_PERCENTILE": str(SLO_PERCENTILE),
+                    "LATENCY_MULTIPLIER": str(LATENCY_MULTIPLIER),
+                    "DEVICE_MEMORY": str(DEVICE_MEMORY),
+                    "INTERFERENCE_DELTA_THRESHOLD": str(pipeline_config.get("INTERFERENCE_DELTA_THRESHOLD", 0.1)),
                     "COST_C": COST_C,
                     "COST_G": COST_G,
                     "GPU_SCALING_STEP": GPU_SCALING_STEP,
@@ -646,6 +666,27 @@ def make_prompt(target_len, pipeline=pipeline_name):
     return best
 
 
+def make_kv_payload(seq_len, pipeline=pipeline_name):
+    """Fabricate a zero KV cache for decode-only load generation.
+
+    Only tensor shapes matter for decode latency; values are zeros.
+    """
+    import io
+    import torch
+
+    geom = DECODE_KV_BY_PIPELINE.get(pipeline)
+    if geom is None:
+        raise NotImplementedError(f"No KV geometry configured for pipeline {pipeline}")
+    kv = []
+    for _ in range(geom["num_layers"]):
+        k = torch.zeros(1, geom["num_heads"], seq_len, geom["head_dim"], dtype=torch.float16)
+        v = torch.zeros(1, geom["num_heads"], seq_len, geom["head_dim"], dtype=torch.float16)
+        kv.append((k, v))
+    buffer = io.BytesIO()
+    torch.save({"kv": kv, "first_token": 1, "prompt_len": seq_len}, buffer)
+    return base64.b64encode(buffer.getvalue()).decode("utf-8")
+
+
 def write_prometheus_config(metrics_port: int, k8s_namespace: str, path: str) -> None:
     """Write a Prometheus config scoped to one experiment."""
     config = f"""global:
@@ -740,6 +781,9 @@ if __name__ == "__main__":
         im = cv2.imread(f"./zidane.jpg")
         im = cv2.resize(im, dsize=(640, 640), interpolation=cv2.INTER_CUBIC)
         encoded = base64.b64encode(cv2.imencode(".jpeg", im)[1].tobytes()).decode("utf-8")
+    elif pipeline_name in DECODE_ONLY_PIPELINES:
+        seq_len = pipeline_config["stages"][0]["model_params"].get("seq_len", 128)
+        encoded = make_kv_payload(seq_len, pipeline=pipeline_name)
     elif pipeline_name in LLM_PIPELINES:
         seq_len = pipeline_config["stages"][0]["model_params"].get("seq_len", 128)
         encoded, _ = make_prompt(seq_len, pipeline=pipeline_name)

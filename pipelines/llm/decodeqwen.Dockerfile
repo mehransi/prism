@@ -1,0 +1,21 @@
+FROM python:3.12.3-slim
+
+WORKDIR /app
+RUN pip install --upgrade pip
+RUN pip install numpy==2.2.6
+RUN pip install torch==2.11.0
+RUN pip install aiohttp==3.13.5
+RUN pip install transformers==4.57.1
+RUN pip install safetensors==0.6.2
+RUN pip install protobuf==5.29.3
+RUN pip install sentencepiece==0.2.0
+
+COPY qwen2.5-1.5B-Instruct model_store/qwen2.5-1.5B-Instruct
+COPY model_server.py model_server.py
+COPY llm_base.py llm_base.py
+COPY decode.py decode.py
+
+ENV HF_HUB_OFFLINE=1
+ENV TRANSFORMERS_OFFLINE=1
+
+ENTRYPOINT ["python", "decode.py"]
