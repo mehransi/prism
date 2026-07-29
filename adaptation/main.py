@@ -43,7 +43,7 @@ class PipelineAdapter:
         self.vertical_stabilization_counter = 0
         self.k8s_namespace = os.environ["K8S_NAMESPACE"]
         self.pipeline_slo = int(os.environ["LATENCY_SLO"])
-        self.scale_out_threshold = float(os.getenv("SCALE_OUT_THRESHOLD", 0.7))
+        self.scale_out_threshold = float(os.environ["SCALE_OUT_THRESHOLD"])
         self.interference_delta_threshold = float(os.environ["INTERFERENCE_DELTA_THRESHOLD"])
         self.model_params_by_stage = _load_indexed_dict("MODEL_PARAMS_BY_STAGE")
         self.container_config_by_stage = _load_indexed_dict("CONTAINER_CONFIG_BY_STAGE")
@@ -87,6 +87,8 @@ class PipelineAdapter:
 
         logging.basicConfig(level=logging.INFO, stream=sys.stderr)
         self.logger = logging.getLogger(__name__)
+
+        self.logger.info(f"datetime={str(datetime.now())}, scale_out_threshold: {self.scale_out_threshold}, interference_delta_threshold: {self.interference_delta_threshold}")
 
 
     def get_state_from_redis(self) -> dict:
@@ -328,7 +330,7 @@ class PipelineAdapter:
             if not new_state[i]:
                 continue
             average_gpu_allocated = sum(x["gpu"] for x in new_state[i]) / len(new_state[i])
-            if average_gpu_allocated > self.scale_out_threshold * self.model_params_by_stage[i]["max_gpu"]:
+            if average_gpu_allocated >= self.scale_out_threshold * self.model_params_by_stage[i]["max_gpu"]:
                 async with self.scale_out_lock:
                     if not self.scale_out_in_progress[i]:
                         self.scale_out_in_progress[i] = True
@@ -459,8 +461,6 @@ class PipelineAdapter:
 
     async def adapt_il(self):
         start_time = time.perf_counter()
-
-        await self.refresh_interference()
 
         rates = await asyncio.gather(*(self.get_current_rps(i) for i in range(self.num_stages)))
         for i in range(1, self.num_stages):

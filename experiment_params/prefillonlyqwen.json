@@ -1,5 +1,5 @@
 {
-    "SLO": 200,
+    "SLO": 160,
     "SLO_PERCENTILE": 95,
     "vertical_stabilization": 5,
     "INTERFERENCE_DELTA_THRESHOLD": 0.2,

@@ -312,27 +312,25 @@ def feature_vector(target: Workload, cotenant: list[Workload], node: str) -> np.
     if GPU_SPEC.get(node) is None:
         GPU_SPEC[node] = {"mem_bw_gbps": 672, "sm": 100, "tflops": 44.1}  # TODO: Should be dynamically loaded from the node
 
-    m_time = min(target.q / GPU_SPEC[node]["mem_bw_gbps"], target.L)
-    m_i = m_time / target.L
-    c_i = 1.0 - m_i
-    cot = Workload("", 0, 0.0, 0, 0)
-    for w in cotenant:
-        cot.b += w.b
-        cot.f += w.f
-        cot.pct += w.pct
+    bw = GPU_SPEC[node]["mem_bw_gbps"]
+    sm = GPU_SPEC[node]["sm"]
+    tflops = GPU_SPEC[node]["tflops"]
+    eps = 1e-12
+    active = [target, *cotenant]
+    total_b = sum(w.b for w in active)
+    total_f = sum(w.f for w in active)
     return np.array([
-        target.b / GPU_SPEC[node]["mem_bw_gbps"],
-        target.pct / GPU_SPEC[node]["sm"],
-        target.f / GPU_SPEC[node]["tflops"],
-        cot.b / GPU_SPEC[node]["mem_bw_gbps"],
-        cot.pct / GPU_SPEC[node]["sm"],
-        cot.f / GPU_SPEC[node]["tflops"],
-        m_i, c_i,
+        total_b / bw,
+        total_f / tflops,
+        target.f / max(total_f, eps),
+        target.b / max(total_b, eps),
+        target.pct / sm,
+        sum(w.pct for w in cotenant) / sm,
     ], dtype=float)
 
 
 def predict_hp(rf: RandomForestRegressor, x: np.ndarray) -> float:
-    return float(np.clip(rf.predict(x.reshape(1, -1))[0], 0.0, 1.0))
+    return float(max(0.0, rf.predict(x.reshape(1, -1))[0]))
 
 
 def compute_delta(target_desc: dict) -> float:

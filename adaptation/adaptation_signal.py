@@ -18,7 +18,7 @@ def signal():
         path = path + f"-{adapter_type}"
 
     try:
-        requests.post(f"http://localhost:8000/{path}", timeout=10)
+        requests.post(f"http://localhost:8000/{path}", timeout=20)
     except (TimeoutError, requests.exceptions.Timeout, requests.exceptions.ReadTimeout):
         logger.error(f"The reconfiguration timed out")
 

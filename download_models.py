@@ -43,35 +43,44 @@ def download_torchvision() -> None:
     download_resnet("resnet50", resnet50, ResNet50_Weights.IMAGENET1K_V2)
 
 
-def download_yolov8s() -> None:
-    dest = MODEL_STORE / "yolov8s.pt"
+def download_yolov8(variant: str) -> None:
+    filename = f"{variant}.pt"
+    dest = MODEL_STORE / filename
     if dest.exists():
-        print("skip yolov8s.pt (already in model_store)")
+        print(f"skip {filename} (already in model_store)")
         return
 
-    print("downloading yolov8s.pt ...", flush=True)
+    print(f"downloading {filename} ...", flush=True)
     try:
         from ultralytics.utils.downloads import attempt_download_asset
 
-        cached = Path(attempt_download_asset("yolov8s.pt"))
+        cached = Path(attempt_download_asset(filename))
     except ImportError:
         import torch
 
-        url = "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8s.pt"
-        cached = Path(torch.hub.get_dir()) / "checkpoints" / "yolov8s.pt"
+        url = f"https://github.com/ultralytics/assets/releases/download/v8.3.0/{filename}"
+        cached = Path(torch.hub.get_dir()) / "checkpoints" / filename
         cached.parent.mkdir(parents=True, exist_ok=True)
         torch.hub.download_url_to_file(url, str(cached), progress=True)
 
     if not cached.exists():
-        sys.exit(f"expected yolov8s weights at {cached}")
+        sys.exit(f"expected {filename} weights at {cached}")
     _copy_cached(cached, dest)
 
 
-def download_qwen25() -> None:
-    model_id = "qwen/Qwen2.5-1.5B-Instruct"
-    dest = MODEL_STORE / "qwen2.5-1.5B-Instruct"
+def download_yolov8s() -> None:
+    download_yolov8("yolov8s")
+
+
+def download_yolov8m() -> None:
+    download_yolov8("yolov8m")
+
+
+def _save_hf_llm(model_id: str, dest: Path, *, normalize_smol: bool = False) -> None:
     if (dest / "config.json").exists():
-        print("skip qwen2.5-1.5B-Instruct (already in model_store)")
+        if normalize_smol:
+            _normalize_smollm2_tokenizer_config(dest)
+        print(f"skip {dest.name} (already in model_store)")
         return
 
     print(f"downloading {model_id} ...", flush=True)
@@ -79,6 +88,30 @@ def download_qwen25() -> None:
 
     tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True)
     model = AutoModelForCausalLM.from_pretrained(model_id)
+    dest.mkdir(parents=True, exist_ok=True)
+    tokenizer.save_pretrained(dest)
+    model.save_pretrained(dest)
+    if normalize_smol:
+        _normalize_smollm2_tokenizer_config(dest)
+    print(f"  wrote {dest}")
+
+
+def download_qwen25() -> None:
+    _save_hf_llm("qwen/Qwen2.5-1.5B-Instruct", MODEL_STORE / "qwen2.5-1.5B-Instruct")
+
+
+def download_olmoe() -> None:
+    """OLMoE-1B-7B-0924: open MoE (~7B total, ~1.3B active, ~14GB fp16)."""
+    dest = MODEL_STORE / "OLMoE-1B-7B-0924"
+    if (dest / "config.json").exists():
+        print(f"skip {dest.name} (already in model_store)")
+        return
+
+    print("downloading allenai/OLMoE-1B-7B-0924 ...", flush=True)
+    from transformers import AutoTokenizer, OlmoeForCausalLM
+
+    tokenizer = AutoTokenizer.from_pretrained("allenai/OLMoE-1B-7B-0924", use_fast=True)
+    model = OlmoeForCausalLM.from_pretrained("allenai/OLMoE-1B-7B-0924")
     dest.mkdir(parents=True, exist_ok=True)
     tokenizer.save_pretrained(dest)
     model.save_pretrained(dest)
@@ -86,22 +119,33 @@ def download_qwen25() -> None:
 
 
 def download_smollm2() -> None:
-    model_id = "HuggingFaceTB/SmolLM2-135M-Instruct"
-    dest = MODEL_STORE / "SmolLM2-135M-Instruct"
-    if (dest / "config.json").exists():
-        _normalize_smollm2_tokenizer_config(dest)
-        print("skip SmolLM2-135M-Instruct (already in model_store)")
+    _save_hf_llm(
+        "HuggingFaceTB/SmolLM2-135M-Instruct",
+        MODEL_STORE / "SmolLM2-135M-Instruct",
+        normalize_smol=True,
+    )
+
+
+def download_smollm360() -> None:
+    _save_hf_llm(
+        "HuggingFaceTB/SmolLM2-360M-Instruct",
+        MODEL_STORE / "SmolLM2-360M-Instruct",
+        normalize_smol=True,
+    )
+
+
+def download_stable_diffusion() -> None:
+    dest = MODEL_STORE / "stable-diffusion-v1-5"
+    if (dest / "model_index.json").exists():
+        print("skip stable-diffusion-v1-5 (already in model_store)")
         return
 
-    print(f"downloading {model_id} ...", flush=True)
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    print("downloading runwayml/stable-diffusion-v1-5 ...", flush=True)
+    from diffusers import StableDiffusionPipeline
 
-    tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True)
-    model = AutoModelForCausalLM.from_pretrained(model_id)
+    pipe = StableDiffusionPipeline.from_pretrained("runwayml/stable-diffusion-v1-5")
     dest.mkdir(parents=True, exist_ok=True)
-    tokenizer.save_pretrained(dest)
-    model.save_pretrained(dest)
-    _normalize_smollm2_tokenizer_config(dest)
+    pipe.save_pretrained(dest)
     print(f"  wrote {dest}")
 
 
@@ -122,8 +166,12 @@ def main() -> None:
     MODEL_STORE.mkdir(parents=True, exist_ok=True)
     download_torchvision()
     download_yolov8s()
+    download_yolov8m()
     download_smollm2()
+    download_smollm360()
     download_qwen25()
+    download_olmoe()
+    download_stable_diffusion()
     print(f"done — weights in {MODEL_STORE}")
 
 
