@@ -90,14 +90,18 @@ workload_file = f"workload-{workload_type}.txt"
 with open(workload_file) as f:
     wl = f.read()
 
+
+DEFAULT_DELTA_ZERO = "false"
+
 wl_divider = 1
 if workload_type == "twitter":
     wl_divider = 1
 elif workload_type == "azure":
     wl_divider = 8
 else:
+    DEFAULT_DELTA_ZERO = "true"
     if pipeline_name == "prefillonlyqwen":
-        wl_divider = 12.85
+        wl_divider = 22
     elif pipeline_name == "decodeonlyqwen":
         wl_divider = 60
     elif pipeline_name == "prefillonly":
@@ -168,6 +172,10 @@ def get_queuing(batch, rate):
     return math.ceil(1000 * gamma.ppf(SLO_PERCENTILE / 100, a=batch-1, scale=1/rate))
 
 
+def rate_confidence(rate: int):
+    # 99%
+    return rate + 2.576 * rate ** 0.5
+
 initial_replicas = [1] * num_stages
 initial_batches = [1] * num_stages
 initial_cpus = [pipeline_config["stages"][i]["model_params"]["base_cpu"] for i in range(num_stages)]
@@ -186,14 +194,14 @@ if adapter_type == "fa2":
         initial_gpus[i] = mp["base_gpu"]
         ins = {"cpu": 1, "gpu": mp["base_gpu"], "batch": 1}
         tp = stage_throughput(ins, mp)
-        initial_replicas[i] = max(1, math.ceil((inferline_base_arrival + 2 * (inferline_base_arrival ** .5)) / tp))
+        initial_replicas[i] = max(1, math.ceil(rate_confidence(inferline_base_arrival) / tp))
 elif adapter_type == "il":
     initial_cpus = [1] * num_stages
     initial_batches = [1] * num_stages
     initial_gpus = [pipeline_config["stages"][stage]["model_params"]["max_gpu"] for stage in range(num_stages)]
     for i in range(num_stages):
         tp = 1000 // stage_latency({"cpu": initial_cpus[i], "gpu": initial_gpus[i], "batch": 1}, pipeline_config["stages"][i]["model_params"])
-        initial_replicas[i] = max(1, math.ceil((inferline_base_arrival + 2 * (inferline_base_arrival ** .5)) / tp))
+        initial_replicas[i] = max(1, math.ceil(rate_confidence(inferline_base_arrival) / tp))
     
     def get_cost(replicas, gpus, cpus):
         cost = 0
@@ -212,8 +220,8 @@ elif adapter_type == "il":
                 return False
             l = stage_latency({"cpu": cpu_list[stage], "gpu": gpu_list[stage], "batch": batch_list[stage]}, pipeline_config["stages"][stage]["model_params"])
             tp = replica_list[stage] * int(1000 * batch_list[stage] / l)
-            print("hhhhhhhhhhhhhhhh", tp,  inferline_base_arrival + 2 * (inferline_base_arrival ** .5), replica_list, batch_list, l)
-            if tp < inferline_base_arrival + 2 * (inferline_base_arrival ** .5):
+            print("hhhhhhhhhhhhhhhh", tp,  rate_confidence(inferline_base_arrival), replica_list, batch_list, l)
+            if tp < rate_confidence(inferline_base_arrival):
                 return False
             e2e += l + get_queuing(batch_list[stage], inferline_average_arrival)
         if e2e > SLO:
@@ -280,20 +288,21 @@ elif adapter_type == project_name:
             initial_gpus[i] = mp["base_gpu"]
             ins = {"cpu": 1, "gpu": mp["base_gpu"], "batch": 1}
             tp = stage_throughput(ins, mp)
-            initial_replicas[i] = max(1, math.ceil((inferline_base_arrival + 2 * (inferline_base_arrival ** .5)) / tp))
-    else:
+            initial_replicas[i] = max(1, math.ceil(rate_confidence(inferline_base_arrival) / tp))
+    elif workload_type == "manual":
         for i in range(num_stages):
             mp = pipeline_config["stages"][i]["model_params"]
             if pipeline_name == "prefillonlyqwen":
-                initial_gpus[i] = 30
+                initial_gpus[i] = 20
                 initial_batches[i] = 2
             elif pipeline_name == "decodeonlyqwen":
-                initial_gpus[i] = 20
+                initial_gpus[i] = 10
                 initial_batches[i] = 16
             elif pipeline_name == "prefillonly":
                 initial_gpus[i] = 20
                 initial_batches[i] = 2
-            else:
+            elif pipeline_name == "video":
+                pipeline_config["INTERFERENCE_DELTA_THRESHOLD"] = 0.4
                 if i == 0:
                     initial_gpus[i] = 30
                     initial_batches[i] = 14
@@ -442,6 +451,7 @@ def deploy_adapter(next_target_endpoints, prometheus_endpoint, queue_endpoints, 
                     "DEVICE_MEMORY": str(DEVICE_MEMORY),
                     "INTERFERENCE_DELTA_THRESHOLD": str(pipeline_config.get("INTERFERENCE_DELTA_THRESHOLD", 0.1)),
                     "SCALE_OUT_THRESHOLD": str(pipeline_config.get("scale_out_threshold", 0.75)),
+                    "DEFAULT_DELTA_ZERO": DEFAULT_DELTA_ZERO,
                     "COST_C": COST_C,
                     "COST_G": COST_G,
                     "GPU_SCALING_STEP": GPU_SCALING_STEP,

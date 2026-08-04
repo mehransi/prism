@@ -18,6 +18,11 @@ COST_C = float(os.getenv("COST_C", 8))  # 0.008$/h per physical
 COST_G = float(os.getenv("COST_G", 260))  # 0.26$/h per device (RTX 4070 Ti Super)
 
 
+
+def rate_confidence(rate:int):
+    # 99%
+    return rate + 2.576 * rate ** 0.5
+
 _GAMMA_CACHE = {}
 def _get_cached_gamma(b: int, rate: int) -> int:
     if rate == 0:
@@ -142,7 +147,7 @@ def find_config_for_stage(rate, queue_size, stage, instances, model_params_by_st
         item = (item[0], item[1], {**item[2]})
         heappush(h, item)
     
-    while sum([ins[0] for ins in h]) < queue_size + rate + 2 * (rate ** .5):
+    while sum([ins[0] for ins in h]) < queue_size + rate_confidence(rate):
         action_taken = False
         for action in actions:
             item = heappop(h)
@@ -184,7 +189,7 @@ def find_config_for_stage(rate, queue_size, stage, instances, model_params_by_st
         if action_taken is False:
             break
         
-    if sum([ins[0] for ins in h]) >= queue_size + rate + 2 * (rate ** 0.5):
+    if sum([ins[0] for ins in h]) >= queue_size + rate_confidence(rate):
         for ins in h:
             ins[2]["batch_timeout"] = get_queuing(rate, ins[2]["batch"])
         cache_map[(stage, latency_budget)] = h[:]
@@ -281,7 +286,7 @@ def scale_down_action(rate, queue_size, stage, instances, model_params_by_stage,
     
     selected_instance["batch_timeout"] = get_queuing(rate, selected_instance["batch"])
     instances[selected_index] = (get_throughput(selected_instance, model_params), instances[selected_index][1], selected_instance)
-    if sum([ins[0] for ins in instances]) >= rate + 2 * (rate ** .5):
+    if sum([ins[0] for ins in instances]) >= rate_confidence(rate):
         return instances[:]
     else:
         for i in range(len(instances)):
@@ -300,7 +305,7 @@ def scale_down_action(rate, queue_size, stage, instances, model_params_by_stage,
             instance["batch"] -= 1
             instance["batch_timeout"] = get_queuing(rate, instance["batch"])
             instances[i] = (get_throughput(instance, model_params), instances[i][1], instance)
-    if sum([ins[0] for ins in instances]) >=  rate + 2 * (rate ** .5):
+    if sum([ins[0] for ins in instances]) >=  rate_confidence(rate):
         return instances[:]
     return None
 
@@ -416,7 +421,7 @@ def fa2(rates: List[int], model_params_by_stage: Dict[int, dict], pipeline_param
             tp = get_throughput(candidate, model_params)
             if tp == 0:
                 continue
-            replicas = math.ceil((rate + 2 * (rate ** 0.5)) / tp)
+            replicas = math.ceil(rate_confidence(rate) / tp)
             cost = replicas * ((gpus[stage] * 0.01) * COST_G + COST_C * cpus[stage] + model_params["RAM"])
             if cost < best_cost:
                 best_cost = cost
@@ -572,7 +577,7 @@ if __name__ == "__main__":
     print(get_latency(sample_ins2, model_params_by_s[1]))
     print(get_queuing(100, sample_ins2["batch"]))
     print(get_throughput(sample_ins2, model_params_by_s[1]))
-    # print(get_cost([sample_ins] * 2, model_params_by_s[0]))
+
     print("-" * 50)
     for s in instances_by_s:
         tp = sum([get_throughput(ins, model_params_by_s[s]) for ins in instances_by_s[s]])

@@ -1,8 +1,8 @@
 {
-    "SLO": 160,
+    "SLO": 285,
     "SLO_PERCENTILE": 95,
     "vertical_stabilization": 5,
-    "INTERFERENCE_DELTA_THRESHOLD": 0.2,
+    "INTERFERENCE_DELTA_THRESHOLD": 0.1,
     "stages": [
         {
             "stage_name": "prefillqwen",

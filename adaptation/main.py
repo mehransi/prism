@@ -24,6 +24,7 @@ from optimizer import (
     get_cost,
     calculate_gpu_memory,
     base_gpu_latency_seconds,
+    rate_confidence,
 )
 
 project_name = "adaip"
@@ -173,7 +174,12 @@ class PipelineAdapter:
         except Exception:
             instance.setdefault("interference_delta", 0.0)
             return
-        old_delta = instance.get("interference_delta")
+        default_delta_zero = os.getenv("DEFAULT_DELTA_ZERO", "false")
+        if default_delta_zero == "true":
+            default_delta = 0.0
+        else:
+            default_delta = None
+        old_delta = instance.get("interference_delta", default_delta)
         self.logger.info(f"datetime={str(datetime.now())}, new_delta: {new_delta}, old_delta: {old_delta}, threshold: {self.interference_delta_threshold}, instance: {instance['name']}")
         if (
             old_delta is not None
@@ -315,7 +321,7 @@ class PipelineAdapter:
                             "batch": self.model_params_by_stage[i]["max_gpu_batch"],
                             "batch_timeout": get_queuing(rates[i], self.model_params_by_stage[i]["max_gpu_batch"])
                         }
-                         if current_tp[i] < rates[i] + 2 * (rates[i] ** 0.5) + queue_sizes[i]
+                         if current_tp[i] < rate_confidence(rates[i]) + queue_sizes[i]
                          else {**ins}
                         for ins in self.current_state[i]
                     ]
@@ -351,7 +357,7 @@ class PipelineAdapter:
                 get_throughput(x, self.model_params_by_stage[s])
                 for x in self.current_state[s]
             )
-            if stage_tp <= rates[s] + 2 * (rates[s] ** 0.5):
+            if stage_tp <= rate_confidence(rates[s]):
                 res = False
                 break
         return res
@@ -371,7 +377,7 @@ class PipelineAdapter:
             if avg_cpu > mp["base_cpu"]:
                 continue
             tp_after = sum(get_throughput(x, mp) for x in instances[:-1])
-            if tp_after >= rates[s] + 2 * (rates[s] ** 0.5):
+            if tp_after >= rate_confidence(rates[s]):
                 return s
         return None
     
