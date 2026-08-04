@@ -71,12 +71,16 @@ class Server:
             await asyncio.sleep(0.002)
             request = await self.fetch_request()
             if request:
+                for req in request:
+                    req[f"arrival-{self.__class__.__name__}"] = time.time()
                 t = time.perf_counter()
                 for j in range(0, len(request), self.batch_size):  # Sometimes a batch is fetched, and batch size changed after
                     reqs = request[j:j+self.batch_size]
                     outputs = await self.infer(reqs)
+                    leaving_time = time.time()
                     for output in outputs:
                         output[f"{self.__class__.__name__}-overall-{len(outputs)}"] = round(time.perf_counter() - t, 3)
+                        output[f"leaving-{self.__class__.__name__}"] = leaving_time
                         asyncio.create_task(self.send(output))
     
     async def fetch_request(self):
@@ -106,11 +110,9 @@ class Server:
     
     async def cpu_infer(self, req):
         batch = []
-        arrival_time = time.time()
         c = 0
         for query in req:
             data = query["data"]
-            query[f"arrival-{self.__class__.__name__}"] = arrival_time
             t = time.perf_counter()
             inp = self.__class__.preprocess(data)
             query[f"{self.__class__.__name__}-prep-time"] = round(time.perf_counter() - t, 3)
@@ -129,7 +131,6 @@ class Server:
             to_send = req[i]
             to_send["data"] = self.__class__.get_next_target_data(preds[i])
             to_send[f"{self.__class__.__name__}-batch-inference-time-{c}"] = infer_time
-            to_send[f"leaving-{self.__class__.__name__}"] = time.time()
             to_send[f"{self.__class__.__name__}-node"] = os.uname()[1]
             outputs.append(to_send)
         return outputs
@@ -232,11 +233,9 @@ class Server:
                         return
                     else:
                         batch = []
-                        arrival_time = time.time()
                         c = 0
                         for query in req:
                             data = query["data"]
-                            query[f"arrival-{cls.__name__}"] = arrival_time
                             t = time.perf_counter()
                             inp = cls.preprocess(data)
                             query[f"{cls.__name__}-prep-time"] = round(time.perf_counter() - t, 3)
@@ -257,7 +256,6 @@ class Server:
                             to_send = req[i]
                             to_send["data"] = cls.get_next_target_data(preds[i])
                             to_send[f"{cls.__name__}-batch-inference-time-{c}"] = infer_time
-                            to_send[f"leaving-{cls.__name__}"] = time.time()
                             to_send[f"{cls.__name__}-node"] = os.uname()[1]
                             outputs.append(to_send)
                         conn.send(outputs)

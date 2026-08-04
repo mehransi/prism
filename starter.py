@@ -173,6 +173,12 @@ initial_batches = [1] * num_stages
 initial_cpus = [pipeline_config["stages"][i]["model_params"]["base_cpu"] for i in range(num_stages)]
 initial_gpus = [0] * num_stages
 inferline_base_arrival = max(workload[:30])
+inferline_average_arrival = sum(workload[:30]) / 30
+
+print("heererererer")
+print(f"{inferline_base_arrival=}")
+print(f"{inferline_average_arrival=}")
+print(get_queuing(10, inferline_average_arrival))
 
 if adapter_type == "fa2":
     for i in range(num_stages):
@@ -209,7 +215,7 @@ elif adapter_type == "il":
             print("hhhhhhhhhhhhhhhh", tp,  inferline_base_arrival + 2 * (inferline_base_arrival ** .5), replica_list, batch_list, l)
             if tp < inferline_base_arrival + 2 * (inferline_base_arrival ** .5):
                 return False
-            e2e += l + get_queuing(batch_list[stage], inferline_base_arrival)
+            e2e += l + get_queuing(batch_list[stage], inferline_average_arrival)
         if e2e > SLO:
             return False
         return True
@@ -487,11 +493,15 @@ def initialize_adapter(adapter_ip):
             }
             for _ in range(initial_replicas[i])
         ]
-    requests.post(
+    response = requests.post(
         f"http://{adapter_ip}:{ADAPTER_PORT}/initialize",
         data=json.dumps({"inferline_base_arrival": inferline_base_arrival, "configs": initial_per_stage}),
         headers={"Content-type": "application/json", "Accept": "application/json"},
     )
+    response.raise_for_status()
+    body = response.json()
+    if not body.get("success"):
+        raise RuntimeError(f"Adapter initialize failed: {body.get('message', body)}")
 
 
 def _get_value(prom_res, divide_by=1, should_round=True):
@@ -767,6 +777,9 @@ if __name__ == "__main__":
     next_target_endpoints[num_stages - 1] = f"{EXPORTER_IP}:{EXPORTER_PORT}"
 
     redis_host, redis_port = get_redis()
+    # Clear stale adapter state before deploy so a crashed prior run cannot
+    # skip /initialize or shorten the adaptation_signal warm-up delay.
+    clear_redis_pipeline_state(redis_host, redis_port)
 
     prometheus_endpoint = f"{os.environ['NODE_IP']}:{prometheus_port}"
 
