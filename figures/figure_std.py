@@ -380,11 +380,3 @@ def draw_experiment_results_with_std():
 
 
 draw_experiment_results_with_std()
-
-"""
-python figures/figure_std.py video twitter 1-15
-Total Cost### AdaIP: 184549 (CV: 3.6%) FA2-gpu: 143844 (CV: 0.2%) Inferline-gpu: 249317 (CV: 0.6%)
-Total Requests### AdaIP: 93451 (CV: 0.0%) FA2-gpu: 93447 (CV: 0.0%) Inferline-gpu: 93433 (CV: 0.0%)
-Violations### AdaIP: 703 (CV: 32.1%, rate: 0.008) FA2-gpu: 6080 (CV: 30.9%, rate: 0.065) ...
-Shaded bands on the figure denote mean +/- CV% at each second.
-"""

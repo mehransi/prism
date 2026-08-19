@@ -22,7 +22,7 @@ else:
 SLOS = {"video":  600, "prefillonlyqwen": 285}
 DEFAULT_SLO = SLOS[model_name]
 
-paper_name = "AdaIP"
+paper_name = "PRISM"
 fa2_name = "FA2"
 inferline_name = "Inferline"
 
@@ -122,13 +122,11 @@ def get_data_from_csv(filename_csv, start_range=0, end_range=645, model_name=mod
 def draw_experiment_results():
     fig, (ax1, ax3) = plt.subplots(2, 1)
     saeed_thickness = 1.5
-    
+    rps_steps = 100
     if workload_type == "azure":
         hw = "cpu"
-        rps_steps = 100
     else:
         hw = "gpu"
-        rps_steps = 200
     p99_list_adaip, cost_list_adaip, rps_list_adaip, total_violations_adaip, within_slo_adaip = get_data_from_csv(
         model_name + f'_adaip_{workload_type}_{DEFAULT_SLO}_0_series'
     )
