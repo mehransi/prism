@@ -134,7 +134,7 @@ def upscaler(rates: List[int], queue_sizes: List[int], instances_by_stage: Dict[
     return new_instances_by_stage
 
 
-def find_config_for_stage(rate, queue_size, stage, instances, model_params_by_stage, latency_budget, cache_map):
+def find_config_for_stage(rate, queue_size, stage, instances, model_params_by_stage, latency_budget, cache_map, vcg=False):
     if cache_map.get((stage, latency_budget)):
         return cache_map[(stage, latency_budget)]
     
@@ -190,9 +190,10 @@ def find_config_for_stage(rate, queue_size, stage, instances, model_params_by_st
             break
         
     if sum([ins[0] for ins in h]) >= queue_size + rate_confidence(rate):
-        for ins in h:
-            if not check_feasible(rate, ins[2], model_params, latency_budget):
-                return None
+        if vcg is False:
+            for ins in h:
+                if not check_feasible(rate, ins[2], model_params, latency_budget):
+                    return None
         for ins in h:
             ins[2]["batch_timeout"] = get_queuing(rate, ins[2]["batch"])
         cache_map[(stage, latency_budget)] = h[:]
@@ -238,6 +239,93 @@ def downscaler(rates: List[int], queue_sizes: List[int], instances_by_stage: Dic
         best_latency_budget = dp[s][best_latency_budget][2]
     
     if not any(_stage_changed(instances_by_stage[s], new_instances_by_stage[s]) for s in instances_by_stage):
+        return None
+
+    return new_instances_by_stage
+
+def vcg_upscaler(
+    rates: List[int],
+    queue_sizes: List[int],
+    instances_by_stage: Dict[int, List[dict]],
+    model_params_by_stage: Dict[int, dict],
+    latency_budgets: Dict[int, int],
+):
+    cache_map = {}
+    new_instances_by_stage = {}
+    for s in instances_by_stage:
+        mp = model_params_by_stage[s]
+        instances = [
+            (get_throughput(x, mp), next(counter), x)
+            for x in instances_by_stage[s]
+        ]
+        heap = find_config_for_stage(
+            rates[s],
+            queue_sizes[s],
+            s,
+            instances,
+            model_params_by_stage,
+            latency_budgets[s],
+            cache_map,
+            vcg=True,
+        )
+        if heap is None:
+            stage_tp = sum(t for t, _, _ in instances)
+  
+            if stage_tp < queue_sizes[s] + rate_confidence(rates[s]):
+                new_instances_by_stage[s] = [
+                    {
+                        **x,
+                        "cpu": 1,
+                        "gpu": mp["max_gpu"],
+                        "batch": mp["max_gpu_batch"],
+                        "batch_timeout": get_queuing(rates[s], mp["max_gpu_batch"]),
+                    }
+                    for x in instances_by_stage[s]
+                ]
+            else:
+                new_instances_by_stage[s] = [{**x} for x in instances_by_stage[s]]
+        else:
+            new_instances_by_stage[s] = [x[2] for x in heap]
+
+    if not any(
+        _stage_changed(instances_by_stage[s], new_instances_by_stage[s])
+        for s in instances_by_stage
+    ):
+        return None
+    return new_instances_by_stage
+
+
+
+def vcg_downscaler(
+    rates: List[int],
+    queue_sizes: List[int],
+    instances_by_stage: Dict[int, List[dict]],
+    model_params_by_stage: Dict[int, dict],
+    latency_budgets: Dict[int, int],
+):
+    new_instances_by_stage = {}
+    for s in range(len(instances_by_stage)):
+        instances = [
+            (get_throughput(x, model_params_by_stage[s]), next(counter), x)
+            for x in instances_by_stage[s]
+        ]
+        new_instances = scale_down_action(
+            rates[s],
+            queue_sizes[s],
+            s,
+            instances,
+            model_params_by_stage,
+            latency_budgets[s],
+        )
+        if new_instances is None:
+            new_instances_by_stage[s] = [{**x} for x in instances_by_stage[s]]
+        else:
+            new_instances_by_stage[s] = [x[2] for x in new_instances]
+
+    if not any(
+        _stage_changed(instances_by_stage[s], new_instances_by_stage[s])
+        for s in instances_by_stage
+    ):
         return None
 
     return new_instances_by_stage

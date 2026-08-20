@@ -17,6 +17,8 @@ from kube_resources.pods import create_pod, get_pod, delete_pod, get_pods, updat
 from optimizer import (
     upscaler,
     downscaler,
+    vcg_upscaler,
+    vcg_downscaler,
     get_latency,
     get_queuing,
     fa2,
@@ -229,6 +231,9 @@ class PipelineAdapter:
 
             self.tp_dict[stage_idx] = int(1000 * configs[0]["batch"] / get_latency(configs[0], self.model_params_by_stage[stage_idx]))
             self.ro_dict[stage_idx] = data["inferline_base_arrival"] / (len(configs) * self.tp_dict[stage_idx])
+        self._static_latency_budgets = data.get("latency_budgets")
+        if self._static_latency_budgets:
+            self._static_latency_budgets = {int(k): v for k, v in self._static_latency_budgets.items()}
         await asyncio.gather(*tasks)
 
         async with self.state_lock:
@@ -317,6 +322,123 @@ class PipelineAdapter:
                     i: [
                         {
                             **ins, "cpu": 1, 
+                            "gpu": self.model_params_by_stage[i]["max_gpu"],
+                            "batch": self.model_params_by_stage[i]["max_gpu_batch"],
+                            "batch_timeout": get_queuing(rates[i], self.model_params_by_stage[i]["max_gpu_batch"])
+                        }
+                         if current_tp[i] < rate_confidence(rates[i]) + queue_sizes[i]
+                         else {**ins}
+                        for ins in self.current_state[i]
+                    ]
+                    for i in range(self.num_stages)
+                }
+
+        await self.apply_changes(new_state, pods)
+
+        # Per-stage scale-out: if avg gpu allocated above threshold for a stage,
+        # spawn a fresh minimal-CPU replica for that stage.
+        for i in range(self.num_stages):
+            if not new_state[i]:
+                continue
+            average_gpu_allocated = sum(x["gpu"] for x in new_state[i]) / len(new_state[i])
+            if average_gpu_allocated >= self.scale_out_threshold * self.model_params_by_stage[i]["max_gpu"]:
+                async with self.scale_out_lock:
+                    if not self.scale_out_in_progress[i]:
+                        self.scale_out_in_progress[i] = True
+                        self.logger.info(
+                            f"datetime={str(datetime.now())}, creating scale_out task for stage {i}"
+                        )
+                        asyncio.create_task(self.scale_out(i))
+
+        self.logger.info(
+            f"datetime={str(datetime.now())}, adaptation took: {time.perf_counter() - start_time:.3f}"
+        )
+
+    async def adapt_vcg(self):
+        start_time = time.perf_counter()
+
+        await self.refresh_interference()
+
+        rates = await asyncio.gather(*(self.get_current_rps(i) for i in range(self.num_stages)))
+        for i in range(1, self.num_stages):
+            rates[i] = max(rates[i], rates[i - 1])
+        current_tp = [
+            sum(
+                get_throughput(x, self.model_params_by_stage[s])
+                for x in self.current_state[s]
+            ) for s in range(self.num_stages)
+        ]
+        queue_sizes = await asyncio.gather(*(self.get_stage_queue_size(i) for i in range(self.num_stages)))
+
+        pods = get_pods(self.k8s_namespace)["pods"]
+        pods = [
+            p
+            for p in pods
+            if p["phase"] == "Running" and p["terminating"] is False
+            and any(p["name"].startswith(self.stage_names[i]) for i in range(self.num_stages))
+        ]
+
+        latency_budgets = self._static_latency_budgets
+
+        self.logger.info(
+            f"datetime={str(datetime.now())}, starting adapt_vcg. "
+            f"current_state: {json.dumps(self.current_state)}"
+        )
+        self.logger.info(
+            f"datetime={str(datetime.now())}, {rates=}, q_by_stage={queue_sizes}, "
+            f"{current_tp=}, {latency_budgets=}, stabilization_counter: {self.vertical_stabilization_counter}"
+        )
+
+        # Stabilization: only scale down after N consecutive low-load decisions.
+        if self._is_over_provisioned(rates, queue_sizes):
+            if self.vertical_stabilization_counter < self.vertical_stabilization:
+                self.vertical_stabilization_counter += 1
+                return
+        self.vertical_stabilization_counter = 0
+
+        new_state = None
+        scaled_in_stage = None
+
+        if self._is_over_provisioned(rates, queue_sizes):
+            # Try a per-stage scale-in: if any stage has avg-cpu near min_cpu and
+            # removing one replica still meets the rate, drop one pod from that stage.
+            scaled_in_stage = self._try_pick_scale_in_stage(rates)
+            if scaled_in_stage is not None:
+                pod_to_delete = self.current_state[scaled_in_stage][-1]
+                async with self.state_lock:
+                    self.logger.info(
+                        f"datetime={str(datetime.now())}, scaling in stage {scaled_in_stage}: "
+                        f"deleting pod: {pod_to_delete['name']}"
+                    )
+                    delete_pod(pod_to_delete["name"], namespace=self.k8s_namespace)
+                    self.current_state[scaled_in_stage] = self.current_state[scaled_in_stage][:-1]
+                    self.redis.set(self.redis_key, json.dumps(self.current_state))
+                return
+
+            # Otherwise call vcg_downscaler to lower per-replica resources.
+            new_state = vcg_downscaler(
+                rates, queue_sizes, self.current_state, self.model_params_by_stage,
+                latency_budgets,
+            )
+            self.logger.info(
+                f"datetime={str(datetime.now())}, scaling down action: {json.dumps(new_state)}"
+            )
+            if new_state is None:
+                return
+        else:
+            new_state = vcg_upscaler(
+                rates, queue_sizes, self.current_state, self.model_params_by_stage,
+                latency_budgets,
+            )
+            self.logger.info(
+                f"datetime={str(datetime.now())}, scaling up action: {json.dumps(new_state)}"
+            )
+            if new_state is None:
+                # Saturate every stage at its max gpu as last resort.
+                new_state = {
+                    i: [
+                        {
+                            **ins, "cpu": 1,
                             "gpu": self.model_params_by_stage[i]["max_gpu"],
                             "batch": self.model_params_by_stage[i]["max_gpu_batch"],
                             "batch_timeout": get_queuing(rates[i], self.model_params_by_stage[i]["max_gpu_batch"])
@@ -921,6 +1043,10 @@ async def decide_il(request):
     return web.json_response(await adapter.adapt_il())
 
 
+async def decide_vcg(request):
+    return web.json_response(await adapter.adapt_vcg())
+
+
 app = web.Application()
 app.add_routes(
     [
@@ -929,6 +1055,7 @@ app.add_routes(
         web.post("/decide", decide),
         web.post("/decide-fa2", decide_fa2),
         web.post("/decide-il", decide_il),
+        web.post("/decide-vcg", decide_vcg),
     ]
 )
 if __name__ == "__main__":

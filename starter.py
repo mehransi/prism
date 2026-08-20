@@ -52,8 +52,8 @@ DECODE_KV_BY_PIPELINE = {
     "decodeonlyqwen": {"num_layers": 28, "num_heads": 2, "head_dim": 128},
 }
 adapter_type = sys.argv[2]
-assert adapter_type in [project_name, "fa2", "il"], (
-    f"Adapter type must be one of {{{project_name}, fa2, il}}"
+assert adapter_type in [project_name, "fa2", "il", "vcg"], (
+    f"Adapter type must be one of {{{project_name}, fa2, il, vcg}}"
 )
 workload_type = sys.argv[3]
 assert workload_type in ["azure", "twitter", "manual"]
@@ -61,7 +61,7 @@ assert workload_type in ["azure", "twitter", "manual"]
 repetition = sys.argv[4]
 
 POD_SCHEDULER_NAME = "default-scheduler"
-if adapter_type in ["fa2", project_name, "il"]:
+if adapter_type in ["fa2", project_name, "il", "vcg"]:
     POD_SCHEDULER_NAME = "my-gpu-scheduler"
 
 with open(f"experiment_params/{pipeline_name}.json") as f:
@@ -281,7 +281,7 @@ elif adapter_type == "il":
         initial_gpus = best["gpu"]
         initial_cpus = best["cpu"]
         initial_replicas = best["replica"]
-elif adapter_type == project_name:
+elif adapter_type in [project_name, "vcg"]:
     if workload_type == "twitter":
         for i in range(num_stages):
             mp = pipeline_config["stages"][i]["model_params"]
@@ -503,9 +503,25 @@ def initialize_adapter(adapter_ip):
             }
             for _ in range(initial_replicas[i])
         ]
+    adict = {"inferline_base_arrival": inferline_base_arrival, "configs": initial_per_stage}
+    if adapter_type == "vcg":
+        sl = {}
+        for i in range(num_stages):
+            sl[i] = stage_latency({"cpu": initial_cpus[i], "gpu": initial_gpus[i], "batch": 1}, pipeline_config["stages"][i]["model_params"])
+        sl_min = min(sl.values())
+
+        shares = {}
+        for i in range(num_stages):
+            shares[i] = sl[i] / sl_min
+        latency_budgets = {}
+        for i in range(num_stages):
+            latency_budgets[i] = int(pipeline_config["SLO"] * shares[i] / (sum(shares.values())))
+        adict["latency_budgets"] = latency_budgets
+        print(f"{latency_budgets=}")
+
     response = requests.post(
         f"http://{adapter_ip}:{ADAPTER_PORT}/initialize",
-        data=json.dumps({"inferline_base_arrival": inferline_base_arrival, "configs": initial_per_stage}),
+        data=json.dumps(adict),
         headers={"Content-type": "application/json", "Accept": "application/json"},
     )
     response.raise_for_status()
