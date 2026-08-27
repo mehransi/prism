@@ -25,6 +25,7 @@ DEFAULT_SLO = SLOS[model_name]
 paper_name = "PRISM"
 fa2_name = "FA2"
 inferline_name = "Inferline"
+VCG_NAME = "VCG+"
 
 
 legend_fontsize = 12
@@ -41,6 +42,7 @@ colors_by_work = {
     paper_name: '#2c7bb6',
     inferline_name: '#d7191c',
     fa2_name: '#fdae61',
+    VCG_NAME: '#41b6c4',
     None: '#ffffbf'
 }
 
@@ -137,24 +139,31 @@ def draw_experiment_results():
     p99_list_inferline, cost_list_inferline, rps_list_inferline, total_violations_inferline, within_slo_inferline = get_data_from_csv(
         model_name + f'_il_{workload_type}_{DEFAULT_SLO}_0_series'
     )
+
+    # p99_list_vcg, cost_list_vcg, rps_list_vcg, total_violations_vcg, within_slo_vcg = get_data_from_csv(
+    #     model_name + f'_vcg_{workload_type}_{DEFAULT_SLO}_0_series'
+    # )
     
     print(
         'Total Cost###',
         'AdaIP:', round(sum(cost_list_adaip)),
         f'FA2-{hw}:', round(sum(cost_list_fa2)), 
-        f'Inferline-{hw}:', round(sum(cost_list_inferline))
+        f'Inferline-{hw}:', round(sum(cost_list_inferline)),
+        # f'VCG+:', round(sum(cost_list_vcg)),
     )
     print(
         'Total Requests###', 
         'AdaIP:', round(sum(rps_list_adaip)), 
         f'FA2-{hw}:', round(sum(rps_list_fa2)),
         f'Inferline-{hw}:', round(sum(rps_list_inferline)),
+        # f'VCG+:', round(sum(rps_list_vcg)),
     )
     print(
         'Violations###', 
         'AdaIP:', round(sum(total_violations_adaip)), round(sum(total_violations_adaip) / sum(rps_list_adaip), 3),
         f'FA2-{hw}:', round(sum(total_violations_fa2)), round(sum(total_violations_fa2) / sum(rps_list_fa2), 3),
         f'Inferline-{hw}:', round(sum(total_violations_inferline)), round(sum(total_violations_inferline) / sum(rps_list_inferline), 3),
+        # f'VCG+:', round(sum(total_violations_vcg)), round(sum(total_violations_vcg) / sum(rps_list_vcg), 3),
     )
 
     fig_length = len(p99_list_adaip)
@@ -167,6 +176,7 @@ def draw_experiment_results():
     line2, = ax1.plot(total_violations_adaip, color=colors_by_work[paper_name], label=paper_name, linewidth=saeed_thickness)
     line3, = ax1.plot(total_violations_fa2, color=colors_by_work[fa2_name], label=fa2_name + "_" + hw.upper(), linewidth=saeed_thickness)
     line4, = ax1.plot(total_violations_inferline, color=colors_by_work[inferline_name], label=inferline_name, linewidth=saeed_thickness)
+    # line5, = ax1.plot(total_violations_vcg, color=colors_by_work[VCG_NAME], label=VCG_NAME, linewidth=saeed_thickness)
     # ax1.plot([0], '--', color='dimgray', linewidth=saeed_thickness * 2, label='SLO')
     # ax1.plot([0], color=colors[0], linewidth=saeed_thickness, label=paper_name)
     # ax1.plot([0], color=colors[1], linewidth=saeed_thickness, label=horizontal_name)
@@ -206,6 +216,7 @@ def draw_experiment_results():
     ax3.plot(cost_list_adaip, color=colors_by_work[paper_name], linewidth=saeed_thickness)
     ax3.plot(cost_list_fa2, color=colors_by_work[fa2_name], linewidth=saeed_thickness)
     ax3.plot(cost_list_inferline, color=colors_by_work[inferline_name], linewidth=saeed_thickness)
+    # ax3.plot(cost_list_vcg, color=colors_by_work[VCG_NAME], linewidth=saeed_thickness)
     ax3.grid(axis='y')
     ax3.set_xticks([x for x in range(0, fig_length + 1, 100)])
     ax3.set_xlabel('Time (s)')
@@ -561,8 +572,8 @@ draw_experiment_results()
 # draw_prefillonlyqwen_colocation_timeseries()
 
 """
-python figures/figure.py video twitter 1-15
-Total Cost### AdaIP: 183063 FA2-gpu: 143202 Inferline-gpu: 248499
-Total Requests### AdaIP: 93171 FA2-gpu: 93169 Inferline-gpu: 93154
-Violations### AdaIP: 702 0.008 FA2-gpu: 6080 0.065 Inferline-gpu: 4367 0.047
+python figures/figure.py video twitter 1-20
+Total Cost### AdaIP: 181991 FA2-gpu: 143214 Inferline-gpu: 248263
+Total Requests### AdaIP: 93170 FA2-gpu: 93165 Inferline-gpu: 93164
+Violations### AdaIP: 670 0.007 FA2-gpu: 6169 0.066 Inferline-gpu: 4528 0.049
 """

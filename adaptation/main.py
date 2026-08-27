@@ -433,22 +433,8 @@ class PipelineAdapter:
             self.logger.info(
                 f"datetime={str(datetime.now())}, scaling up action: {json.dumps(new_state)}"
             )
-            if new_state is None:
-                # Saturate every stage at its max gpu as last resort.
-                new_state = {
-                    i: [
-                        {
-                            **ins, "cpu": 1,
-                            "gpu": self.model_params_by_stage[i]["max_gpu"],
-                            "batch": self.model_params_by_stage[i]["max_gpu_batch"],
-                            "batch_timeout": get_queuing(rates[i], self.model_params_by_stage[i]["max_gpu_batch"])
-                        }
-                         if current_tp[i] < rate_confidence(rates[i]) + queue_sizes[i]
-                         else {**ins}
-                        for ins in self.current_state[i]
-                    ]
-                    for i in range(self.num_stages)
-                }
+            if new_state is None:  # Saturation is done in vcg_upscaler
+                return
 
         await self.apply_changes(new_state, pods)
 

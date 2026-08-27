@@ -153,9 +153,14 @@ def find_config_for_stage(rate, queue_size, stage, instances, model_params_by_st
             item = heappop(h)
             instance = item[2]
             if action == "ib":
+                curr_gpu = instance["gpu"]
                 instance["batch"] += 1
+                requested_gpu_mem = calculate_gpu_memory(instance["batch"], model_params)
+                memory_percentage = math.ceil((100 * requested_gpu_mem / DEVICE_MEMORY) / GPU_SCALING_STEP) * GPU_SCALING_STEP
+                instance["gpu"] = max(instance["gpu"], model_params["base_gpu"], memory_percentage)
                 if not check_feasible(rate, instance, model_params, latency_budget):
                     instance["batch"] -= 1
+                    instance["gpu"] = curr_gpu
                     heappush(h, item)
                     continue
                 heappush(h, (get_throughput(instance, model_params), item[1], instance))
@@ -173,9 +178,7 @@ def find_config_for_stage(rate, queue_size, stage, instances, model_params_by_st
             elif action == "ig":
                 curr_gpu = instance["gpu"]
                 curr_cpu = instance["cpu"]
-                requested_gpu_mem = calculate_gpu_memory(instance["batch"], model_params)
-                memory_percentage = math.ceil((100 * requested_gpu_mem / DEVICE_MEMORY) / GPU_SCALING_STEP) * GPU_SCALING_STEP
-                instance["gpu"] = max(instance["gpu"] + GPU_SCALING_STEP, model_params["base_gpu"], memory_percentage)
+                instance["gpu"] = instance["gpu"] + GPU_SCALING_STEP
                 instance["cpu"] = 1
                 if not check_feasible(rate, instance, model_params, latency_budget):
                     instance["gpu"] = curr_gpu
